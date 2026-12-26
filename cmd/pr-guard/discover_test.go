@@ -46,6 +46,26 @@ func TestHelp(t *testing.T) {
 	}
 }
 
+func TestVersionAlias(t *testing.T) {
+	var version, versionDiag, alias, aliasDiag bytes.Buffer
+	if code := runCLI(t.Context(), []string{"version"}, nil, &version, &versionDiag, nil); code != 0 {
+		t.Fatalf("version: exit %d, stderr %q", code, versionDiag.String())
+	}
+	if code := runCLI(t.Context(), []string{"--version"}, nil, &alias, &aliasDiag, nil); code != 0 {
+		t.Fatalf("--version: exit %d, stderr %q", code, aliasDiag.String())
+	}
+	if alias.String() != version.String() || aliasDiag.Len() != 0 || versionDiag.Len() != 0 {
+		t.Errorf("version stdout %q, stderr %q; alias stdout %q, stderr %q",
+			version.String(), versionDiag.String(), alias.String(), aliasDiag.String())
+	}
+
+	var out, diag bytes.Buffer
+	if code := runCLI(t.Context(), []string{"read", "--version", "1", "lanes"},
+		strings.NewReader(`{}`), &out, &diag, adapter.Example); code != 0 {
+		t.Errorf("read --version 1: exit %d, stdout %q, stderr %q", code, out.String(), diag.String())
+	}
+}
+
 func TestUnknownCommand(t *testing.T) {
 	var out, diag bytes.Buffer
 	code := runCLI(t.Context(), []string{"synthetic-marker"}, nil, &out, &diag, nil)

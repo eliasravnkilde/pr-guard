@@ -70,7 +70,7 @@ func runCLI(ctx context.Context, args []string, in io.Reader, out, stderr io.Wri
 	switch {
 	case badBackend != nil:
 		problem = badBackend.Error() + helpHint
-	case len(args) == 1 && args[0] == "version":
+	case len(args) == 1 && (args[0] == "version" || args[0] == "--version"):
 		result = map[string]any{"name": "pr-guard", "version": adapter.BuildVersion(), "contract_version": contract.Version}
 		res.Outcome = contract.OK
 	case len(args) == 1 && args[0] == "doctor":

@@ -6,7 +6,7 @@
 | Command | Result |
 | --- | --- |
 | `pr-guard help` | Prints usage as text. `--help` and `-h` do the same, also after another command. |
-| `pr-guard version` | Reports the program and read contract versions. |
+| `pr-guard version` or `pr-guard --version` | Reports the program and read contract versions. |
 | `pr-guard doctor` | [Checks the MCP server and the backend](#doctor). Starts no listener. |
 | `pr-guard tools` | Lists the available tools with their schemas, as the MCP server publishes them. |
 | `pr-guard read [--version N] NAME` | Runs one [read operation](contract.md#read-operations). |
