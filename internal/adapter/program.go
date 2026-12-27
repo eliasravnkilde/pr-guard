@@ -30,7 +30,7 @@ const (
 	maxMessage  = 1 << 20 // Request and reply, each.
 	maxStderr   = 64 << 10
 	readLimit   = 5 * time.Minute
-	writeLimit  = config.WriteLimit
+	writeLimit  = config.AdapterWriteLimit
 	waitMargin  = time.Minute     // Beyond the timeout of a wait_event.
 	stopGrace   = 2 * time.Second // Between SIGTERM and SIGKILL.
 	replyGrace  = time.Second     // For a client that reads its last replies slowly.
@@ -75,9 +75,9 @@ func NewProgram(stop context.Context, path string) (*Program, error) {
 }
 
 // NewBuiltIn starts this executable as the built-in backend, with the same
-// rules as a program. config is the file that the operator selected.
-func NewBuiltIn(stop context.Context, config string) (*Program, error) {
-	if err := backend.CheckConfig(config); err != nil {
+// rules as a program. file is the configuration that the operator selected.
+func NewBuiltIn(stop context.Context, file string) (*Program, error) {
+	if err := backend.CheckConfig(file); err != nil {
 		return nil, err
 	}
 	path, err := os.Executable()
@@ -88,8 +88,11 @@ func NewBuiltIn(stop context.Context, config string) (*Program, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.args = []string{"backend", "--config", config}
-	implemented := backend.Workspace()
+	p.args = []string{"backend", "--config", file}
+	// Once, for the list of tools. Each backend process reads the file again and
+	// says why it cannot use it.
+	cfg, _ := config.Load(file)
+	implemented := backend.Workspace(cfg)
 	p.offers = func(op contract.Operation) bool { return slices.Contains(implemented, op) }
 	return p, nil
 }

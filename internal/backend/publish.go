@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/mikomiel/pr-guard/internal/config"
 	"github.com/mikomiel/pr-guard/internal/contract"
@@ -22,10 +22,11 @@ import (
 // Tests stop a publication here, as a kill would.
 var publishStep = func(string) {}
 
+// Tests shorten the time that is left after the commit.
+var afterCommit = func(ctx context.Context) context.Context { return ctx }
+
 func publication(ctx context.Context, cfg *config.Config, req request) (contract.Response, error) {
 	handle := func(ctx context.Context, r contract.PublishRequest) contract.Response {
-		ctx, cancel := context.WithTimeout(ctx, config.WriteLimit)
-		defer cancel()
 		res := publishRequest(ctx, cfg, req.Session, r)
 		res.Version = r.Version // Publish compares it with the request.
 		return res
@@ -34,31 +35,49 @@ func publication(ctx context.Context, cfg *config.Config, req request) (contract
 }
 
 func publishRequest(ctx context.Context, cfg *config.Config, session string, r contract.PublishRequest) contract.Response {
-	if cfg.Forge == nil || cfg.StateDir == "" || cfg.WorkspaceDir == "" || cfg.Principal == "" {
-		return refuse("publish needs [forge], state_dir, workspace_dir and principal")
-	}
-	if cfg.Forge.WriteToken == nil {
+	if cfg.Forge != nil && cfg.Forge.WriteToken == nil {
 		return refuse("publish needs forge.write_token")
 	}
-	turn, err := workspace.BeginPublication(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, session, r.Handle)
-	switch {
-	case errors.Is(err, workspace.ErrNotHolder):
-		return contract.Response{Outcome: contract.Refused, Reason: contract.NotHolder}
-	case errors.Is(err, workspace.ErrPending):
-		return contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved}
-	case err != nil:
-		return refusedPreview(err)
+	return underLock(cfg, session, contract.OpPublish, r.Handle, workspace.BeginPublication,
+		func(p *publisher) contract.Response {
+			p.req = r
+			return p.run(ctx)
+		})
+}
+
+// underLock runs a write on the workspace of handle under the lock of its record.
+func underLock(cfg *config.Config, session string, op contract.Operation, handle string,
+	begin func(string, string, string, string, string) (*workspace.Publication, error),
+	run func(*publisher) contract.Response) contract.Response {
+	if cfg.Forge == nil || cfg.StateDir == "" || cfg.WorkspaceDir == "" || cfg.Principal == "" {
+		return refuse(string(op) + " needs [forge], state_dir, workspace_dir and principal")
+	}
+	turn, err := begin(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, session, handle)
+	if err != nil {
+		return refusedWrite(err)
 	}
 	defer turn.Close()
-	p := &publisher{cfg: cfg, turn: turn, req: r}
-	res := p.run(ctx)
+	res := run(&publisher{cfg: cfg, turn: turn, req: contract.PublishRequest{Handle: handle}})
 	if (res.Outcome == contract.OK || res.Outcome == contract.Uncertain) && turn.Accept() != nil {
 		tell("the lease of the workspace is not renewed")
 	}
 	return res
 }
 
-// publisher is one publication under the lock of its workspace.
+// refusedWrite is the refusal for an error of the start of a write.
+func refusedWrite(err error) contract.Response {
+	switch {
+	case errors.Is(err, workspace.ErrNotHolder):
+		return contract.Response{Outcome: contract.Refused, Reason: contract.NotHolder}
+	case errors.Is(err, workspace.ErrResolving):
+		return refusal(contract.Unresolved, "", heldText)
+	case errors.Is(err, workspace.ErrPending):
+		return contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved}
+	}
+	return refusedPreview(err)
+}
+
+// publisher is one publication or refresh under the lock of its workspace.
 type publisher struct {
 	cfg        *config.Config
 	turn       *workspace.Publication
@@ -68,6 +87,8 @@ type publisher struct {
 	shadowed   bool // Another ref can take the place of the branch.
 	reader     forge.Reader
 	delivery   publish.Delivery // With the read token until a write is needed.
+	text       *hook.Check      // Writes the texts, or nil.
+	forge      forge.Writer     // Set by writer.
 }
 
 // refusal is a refusal with one problem for the client.
@@ -93,8 +114,9 @@ func notSent(err error) contract.Response {
 	switch {
 	case errors.Is(err, publish.ErrMoved):
 		return stale("expected_tip")
-	case errors.Is(err, publish.ErrNotContained): // No operation here merges it.
-		return unmet(err.Error() + ", prepare a new workspace and copy the changes into it")
+	case errors.Is(err, publish.ErrNotContained):
+		return unmet(err.Error() + ", save your changes outside the workspace, restore its files, call refresh " +
+			"and apply them again. If refresh refuses too, prepare a new workspace and copy them into it")
 	case !errors.Is(err, publish.ErrNoTime) && errors.As(err, &refused):
 		return unmet(refused.Error())
 	}
@@ -117,45 +139,54 @@ func (p *publisher) evidence(commit string) contract.Publication {
 		Snapshot: p.req.Snapshot, Commit: commit}
 }
 
-// run reads everything that a publication rests on, settles an unfinished one
-// and compares the request with the result.
-func (p *publisher) run(ctx context.Context) contract.Response {
+// settled is what a write rests on.
+type settled struct {
+	git        *gitcmd.Runner
+	record     *workspace.Pending // Of the last publication, or nil.
+	unfinished bool
+	outcome    publish.Outcome
+	tip        string // Of the remote branch.
+}
+
+// settle reads everything that a write rests on and settles an unfinished
+// publication. A response ends the request.
+func (p *publisher) settle(ctx context.Context) (settled, *contract.Response) {
+	stop := func(res contract.Response) (settled, *contract.Response) { return settled{}, &res }
 	view := p.turn.View
 	repository, missing := find(p.cfg, view.Repository)
 	if missing != nil {
-		return refuse("the repository of the workspace is not configured")
+		return stop(refuse("the repository of the workspace is not configured"))
 	}
 	p.repository = repository
 	checks, none, err := hook.Configured(p.cfg.Checks, repository)
 	switch {
 	case errors.Is(err, hook.ErrNoScanChoice):
 		tell(err.Error())
-		return refusal(contract.BackendUnavailable, "",
-			"The repository "+repository.Alias+" has no secret_scan. Ask the operator.")
+		return stop(refusal(contract.BackendUnavailable, "",
+			"The repository "+repository.Alias+" has no secret_scan. Ask the operator."))
 	case err != nil:
-		return refuse(err.Error())
+		return stop(refuse(err.Error()))
 	}
-	path, err := exec.LookPath("git")
-	if err != nil {
-		return refuse("cannot find git")
+	if p.text, err = hook.TextCommand(p.cfg.Checks, repository); err != nil {
+		return stop(refuse(err.Error()))
 	}
-	git, err := gitcmd.New(path)
+	git, err := newGit()
 	if err != nil {
-		return refuse("cannot run git")
+		return stop(refuse(err.Error()))
 	}
 	token, err := secret.Read(ctx, p.cfg.Forge.Token)
 	if err != nil {
-		return refuse("cannot read the token")
+		return stop(refuse("cannot read the token"))
 	}
 	p.reader, err = open.Reader(p.cfg.Forge.Kind, p.cfg.Forge.URL, token.Reveal())
 	if err != nil {
-		return refuse("cannot use the forge")
+		return stop(refuse("cannot use the forge"))
 	}
 	remote := workspace.Remote{Alias: repository.Alias, URL: workspace.CloneURL(p.cfg.Forge.URL, repository.Repository),
 		Branch: repository.TargetBranch, Token: token}
 	_, target, err := workspace.FetchTarget(ctx, git, p.cfg.StateDir, remote)
 	if err != nil {
-		return answer(nil, err)
+		return stop(answer(nil, err))
 	}
 	p.delivery = publish.Delivery{
 		Hooks: hook.Runner{Git: git, Repo: view.Clone.Dir, Dir: filepath.Join(p.cfg.StateDir, "checks"),
@@ -164,7 +195,7 @@ func (p *publisher) run(ctx context.Context) contract.Response {
 		Checks: checks, NoChecks: none,
 	}
 	if p.worktree, err = view.Worktree(); err != nil {
-		return refusedPreview(err)
+		return stop(refusedPreview(err))
 	}
 	record, unfinished := p.turn.Record()
 	tip, shadowed, err := remote.Tip(ctx, git, view.Clone, p.delivery.Branch, config.ReadLimit)
@@ -172,36 +203,47 @@ func (p *publisher) run(ctx context.Context) contract.Response {
 	switch {
 	case err != nil && unfinished:
 		tell("cannot read the remote branch")
-		return contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved}
+		return stop(contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved})
 	case err != nil:
-		return refuse("cannot read the remote branch")
+		return stop(refuse("cannot read the remote branch"))
+	}
+
+	// The push of a refresh is confirmed as soon as the branch has its commit.
+	if commit := p.turn.Unpushed(); commit != "" && tip != contract.TipAbsent {
+		found, err := p.delivery.Below(ctx, commit, tip)
+		if err == nil && found && p.turn.ClearUnpushed() != nil {
+			return stop(refuse("cannot store the record of the publication"))
+		}
 	}
 
 	// A closed record is only compared, never changed.
 	var outcome publish.Outcome
 	if record != nil {
-		var next *workspace.Pending
-		outcome, next, err = publish.Settle(ctx, p.worktree, p.delivery, record, tip)
+		outcome, record, unfinished, err = settleRecord(ctx, p.turn, p.worktree, p.delivery, tip, false)
 		switch {
 		case errors.Is(err, gitcmd.ErrIndexLocked):
-			return refusedPreview(err)
+			return stop(refusedPreview(err))
+		case errors.Is(err, errStore):
+			return stop(refuse(err.Error()))
 		case err != nil:
 			tell("cannot settle the publication")
-			return contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved}
-		}
-		if unfinished {
-			// The record below an unfinished one is closed, see workspace.Pending.
-			same := next != nil && next.Commit == record.Commit
-			record = next
-			unfinished = same && (outcome == publish.Unpushed || outcome == publish.Unproven || outcome == publish.Unreadable)
-			if p.turn.Store(record, unfinished) != nil {
-				return refuse("cannot store the record of the publication")
-			}
-			if unfinished && outcome != publish.Unpushed {
-				return contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved}
-			}
+			return stop(contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved})
+		case unfinished && outcome != publish.Unpushed:
+			return stop(contract.Response{Outcome: contract.Refused, Reason: contract.Unresolved})
 		}
 	}
+
+	return settled{git, record, unfinished, outcome, tip}, nil
+}
+
+// run settles an unfinished publication and compares the request with the
+// result.
+func (p *publisher) run(ctx context.Context) contract.Response {
+	s, stopped := p.settle(ctx)
+	if stopped != nil {
+		return *stopped
+	}
+	view, git, record, unfinished, outcome, tip := p.turn.View, s.git, s.record, s.unfinished, s.outcome, s.tip
 
 	state, err := view.State(ctx, git, p.req.ExpectedTip)
 	if err != nil {
@@ -233,9 +275,11 @@ func (p *publisher) run(ctx context.Context) contract.Response {
 		undo = view.Undo(record.Parent)
 	}
 	switch {
+	case !committed && (finish || unfinished) && state.Head == p.turn.Unpushed():
+		return unmet("A refresh has not pushed the commit of the workspace. Call refresh.")
 	case !finish && unfinished:
 		return withUndo(unmet("An earlier commit is not on the remote branch. Publish it first, with empty paths."), undo)
-	case !finish && state.Head != view.Base && !committed:
+	case !finish && state.Head != view.Base && state.Head != view.Refreshed() && !committed:
 		return refusedPreview(workspace.ErrOtherHead)
 	case !finish:
 		return p.publishNew(ctx)
@@ -275,24 +319,76 @@ func closedPull() contract.Response {
 	return contract.Response{Outcome: contract.Refused, Reason: contract.PullRequestClosed, Field: "handle"}
 }
 
-func (p *publisher) scan(ctx context.Context, r contract.PublishRequest) error {
-	return publish.ScanTexts(ctx, p.delivery.Hooks, p.cfg.Checks, p.repository,
-		publish.Texts{Title: r.Title, Body: r.Body})
+func (p *publisher) scan(ctx context.Context, texts publish.Texts) error {
+	return publish.ScanTexts(ctx, p.delivery.Hooks, p.cfg.Checks, p.repository, texts)
 }
 
-// writer reads the write token. The push uses it from now on.
+// textInput is what the text command gets about the request of a publication.
+func textInput(r contract.PublishRequest, base, head string) hook.TextInput {
+	return hook.TextInput{Base: base, Head: head, Title: r.Title, Body: r.Body, Inputs: r.Inputs}
+}
+
+// undescribed reports whether the text command still has to describe the pull
+// request for the head that a push of record has made.
+func (p *publisher) undescribed(record *workspace.Pending) bool {
+	return p.text != nil && record != nil && record.Undescribed
+}
+
+// description runs the text command and the secret scan for head.
+func (p *publisher) description(ctx context.Context, record *workspace.Pending, base, head string) (string, error) {
+	return publish.Description(ctx, p.delivery.Hooks, *p.text, p.cfg.Checks, p.repository,
+		textInput(record.Request, base, head))
+}
+
+// describe writes body to pull request number, which must show head, and closes
+// the note of record.
+func (p *publisher) describe(ctx context.Context, record *workspace.Pending, number int64, head, body string) error {
+	writer, err := p.writer(ctx)
+	if err != nil {
+		return err
+	}
+	err = publish.Describe(ctx, p.reader, writer, publish.PullWant{Repository: p.repository.Repository,
+		Branch: p.delivery.Branch, Target: p.repository.TargetBranch, Head: head, Body: body}, number)
+	if err != nil {
+		return err
+	}
+	publishStep("described")
+	record.Undescribed = false
+	return p.turn.Store(record, false)
+}
+
+// writer reads the write token once. The push uses it from now on.
 func (p *publisher) writer(ctx context.Context) (forge.Writer, error) {
-	read := p.delivery.Remote.Token
-	token, err := secret.Read(ctx, *p.cfg.Forge.WriteToken)
-	if err != nil {
-		return nil, errors.New("cannot read the write token")
+	switch {
+	case p.forge != nil:
+		return p.forge, nil
+	case p.cfg.Forge.WriteToken == nil:
+		return nil, errors.New("there is no forge.write_token")
 	}
-	writer, err := open.Writer(p.cfg.Forge.Kind, p.cfg.Forge.URL, read.Reveal(), token.Reveal())
-	if err != nil {
-		return nil, errors.New("cannot use the write token")
+	writer, token, err := openWriter(ctx, p.cfg, p.delivery.Remote.Token)
+	if err == nil {
+		p.delivery.Remote.Token, p.forge = token, writer
 	}
-	p.delivery.Remote.Token = token
-	return writer, nil
+	return writer, err
+}
+
+// openWriter reads the write token and makes the writer of the forge. read is
+// the read token. Its errors hold nothing private.
+func openWriter(ctx context.Context, cfg *config.Config, read secret.Token) (forge.Writer, secret.Token, error) {
+	token, err := secret.Read(ctx, *cfg.Forge.WriteToken)
+	if err != nil {
+		return nil, token, errors.New("cannot read the write token")
+	}
+	writer, err := open.Writer(cfg.Forge.Kind, cfg.Forge.URL, read.Reveal(), token.Reveal())
+	if err != nil {
+		return nil, token, errors.New("cannot use the write token")
+	}
+	return writer, token, nil
+}
+
+// identity is from the configuration, never from the workspace.
+func (p *publisher) identity() publish.Identity {
+	return publish.Identity{Name: p.cfg.Principal, Email: p.cfg.Principal + "@pr-guard.invalid"}
 }
 
 // publishNew makes the commit of the named files and delivers it.
@@ -306,22 +402,34 @@ func (p *publisher) publishNew(ctx context.Context) contract.Response {
 		return res
 	case p.req.Title == "":
 		return refusal(contract.RequirementsNotMet, "title", "A new commit needs a title.")
-	case len(p.req.Title) > forge.MaxTitle:
+	// A text command writes the title, and Write refuses a long one.
+	case p.text == nil && len(p.req.Title) > forge.MaxTitle:
 		return refusal(contract.RequirementsNotMet, "title", "The title is too long for the forge: at most 255 bytes.")
 	}
 	pulls, err := p.pulls(ctx)
 	if err != nil {
 		return refuse("cannot read from the forge")
 	}
-	switch open, _ := publish.Matching(pulls, "", "", 0); {
-	case len(open) > 1:
+	found, _ := publish.Matching(pulls, "", "", 0)
+	switch {
+	case len(found) > 1:
 		return ambiguous()
 	// A new pull request of this branch would have the old commits again.
-	case len(open) == 0 && len(pulls) > 0:
+	case len(found) == 0 && len(pulls) > 0:
 		return refusal(contract.PullRequestClosed, "handle", "The pull request of this workspace is closed or merged, "+
 			"and none is open. Nothing was published. Prepare a new workspace and copy the changes into it.")
 	}
-	if err := p.scan(ctx, p.req); err != nil {
+	// made has the message of the commit, texts what the forge gets.
+	made, texts := p.req, publish.Texts{Title: p.req.Title, Body: p.req.Body}
+	if p.text != nil {
+		written, err := publish.Write(ctx, p.delivery.Hooks, *p.text, textInput(p.req, p.req.Base, ""))
+		if err != nil {
+			return notSent(err)
+		}
+		texts = publish.Texts{Message: written.Message, Title: written.Title, Body: written.Body}
+		made.Title, made.Body = strings.TrimRight(written.Message, "\n"), ""
+	}
+	if err := p.scan(ctx, texts); err != nil {
 		return notSent(err)
 	}
 	writer, err := p.writer(ctx)
@@ -333,11 +441,13 @@ func (p *publisher) publishNew(ctx context.Context) contract.Response {
 	before, _ := p.turn.Record()
 	// A kill before HEAD moves leaves the earlier one.
 	record := publish.Start(p.req, before)
+	if p.text != nil {
+		record.Title, record.Body, record.Undescribed = texts.Title, texts.Body, true
+	}
 	var refused error
 	judged := false
-	// The identity is from the configuration, never from the workspace.
-	who := publish.Identity{Name: p.cfg.Principal, Email: p.cfg.Principal + "@pr-guard.invalid"}
-	commit, err := publish.Commit(ctx, p.delivery.Hooks.Git, p.worktree, p.req, who, who, p.turn.Lock(),
+	who := p.identity()
+	commit, err := publish.Commit(ctx, p.delivery.Hooks.Git, p.worktree, made, who, who, p.turn.Lock(),
 		func(parent, commit string, entries map[string]string) error {
 			if commit == "" { // HEAD did not move.
 				return p.turn.Store(before, false)
@@ -370,8 +480,8 @@ func (p *publisher) publishNew(ctx context.Context) contract.Response {
 	publishStep("committed")
 
 	d := p.delivery
-	d.Commit = commit
-	tip, err := publish.Push(ctx, d)
+	d.Commit, d.Step, d.Created = commit, "the commit", p.turn.BranchCreated
+	tip, err := publish.Push(afterCommit(ctx), d)
 	publishStep("pushed")
 	if err != nil {
 		tell(err.Error())
@@ -379,11 +489,18 @@ func (p *publisher) publishNew(ctx context.Context) contract.Response {
 	if errors.Is(err, publish.ErrRefused) || errors.Is(err, publish.ErrDenied) {
 		return withUndo(notSent(err), p.turn.View.Undo(record.Parent))
 	}
+	// Nothing was sent, so this is no uncertain end. The commit stays.
+	if errors.Is(err, publish.ErrNoTime) {
+		res := notSent(err)
+		*res.Problems = append(*res.Problems, contract.ProblemEntry{
+			Message: "The commit is in the workspace. Publish it with empty paths."})
+		return res
+	}
 	// An unconfirmed push leaves the record unresolved.
 	if tip != commit || p.turn.Store(record, false) != nil {
 		return p.uncertain(commit, tip)
 	}
-	return p.openPull(ctx, writer, record, tip, true)
+	return p.openPull(ctx, writer, record, tip, number(found), true)
 }
 
 // finish pushes a recorded commit that is only in the workspace, and opens a
@@ -408,24 +525,36 @@ func (p *publisher) finish(ctx context.Context, record *workspace.Pending, tip s
 			return refuse("cannot store the record of the publication")
 		}
 		return closedPull()
-	case pushed && len(found) == 1 && found[0].Head == tip:
+	}
+	open := pushed && len(found) == 1 && found[0].Head == tip
+	switch {
+	case open && !p.undescribed(record):
 		return p.published(tip, found[0].Number)
 	// A closed record was pushed once. A branch that lost it stays without it.
 	case !pushed && !unfinished:
 		return unmet("The remote branch no longer has the commit.")
 	}
 	// The record can be older than the configuration of the scan.
-	if err := p.scan(ctx, record.Request); err != nil {
+	title, body := record.Texts()
+	if err := p.scan(ctx, publish.Texts{Title: title, Body: body}); err != nil {
 		return withUndo(notSent(err), undo)
 	}
 	writer, err := p.writer(ctx)
 	if err != nil {
 		return refuse(err.Error())
 	}
+	// The command also describes a pull request that is still to open, for a
+	// commit from before the operator added it.
+	if p.text != nil && (!pushed || len(found) == 0) {
+		record.Undescribed = true
+		if p.turn.Store(record, unfinished) != nil {
+			return refuse("cannot store the record of the publication")
+		}
+	}
 	wrote := !pushed
 	if !pushed {
 		d := p.delivery
-		d.Commit = record.Commit
+		d.Commit, d.Created = record.Commit, p.turn.BranchCreated
 		tip, err = publish.Push(ctx, d)
 		publishStep("pushed")
 		switch {
@@ -440,24 +569,59 @@ func (p *publisher) finish(ctx context.Context, record *workspace.Pending, tip s
 			return p.uncertain(record.Commit, tip)
 		}
 	}
-	return p.openPull(ctx, writer, record, tip, wrote)
+	return p.openPull(ctx, writer, record, tip, number(found), wrote)
 }
 
-// openPull ends a publication whose commit the remote branch has. wrote says
-// that this call has pushed.
-func (p *publisher) openPull(ctx context.Context, writer forge.Writer, record *workspace.Pending, tip string, wrote bool) contract.Response {
+// openPull ends a publication whose commit the remote branch has. open is the
+// number of the pull request that was open before, or 0. wrote says that this
+// call has pushed.
+func (p *publisher) openPull(ctx context.Context, writer forge.Writer, record *workspace.Pending, tip string,
+	open int64, wrote bool) contract.Response {
+	// The push has moved its head, also if a later step fails.
+	if open != 0 {
+		p.turn.Pull(open, tip)
+	}
+	// A commit on top of a refresh has pushed its merge too.
+	if commit := p.turn.Unpushed(); commit != "" {
+		found, err := p.delivery.Below(ctx, commit, tip)
+		if err != nil || found && p.turn.ClearUnpushed() != nil {
+			return p.uncertain(record.Commit, tip)
+		}
+	}
 	inTarget, err := workspace.IsAncestor(ctx, p.delivery.Hooks.Git, p.delivery.Hooks.Repo, record.Commit, p.delivery.Target)
 	if err != nil {
 		tell("cannot compare the commit with the target branch")
 		return p.uncertain(record.Commit, tip)
 	}
+	title, body := record.Texts()
+	// With the commit in the target and no open one, none is opened, and the
+	// command must not hide that.
+	undescribed := p.undescribed(record) && (open != 0 || !inTarget)
+	if undescribed {
+		if body, err = p.description(ctx, record, p.req.Base, tip); err != nil {
+			tell(err.Error())
+			return p.uncertain(record.Commit, tip)
+		}
+	}
 	result, err := publish.OpenPull(ctx, p.reader, writer, publish.PullWant{
 		Repository: p.repository.Repository, Branch: p.delivery.Branch, Target: p.repository.TargetBranch,
 		Commit: record.Commit, Head: tip, InTarget: inTarget,
-		Title: record.Request.Title, Body: record.Request.Body,
+		Title: title, Body: body,
 	})
 	publishStep("opened")
 	if err == nil && result.Outcome == publish.PullOpen {
+		p.turn.Pull(result.Number, tip)
+		// It was opened since, so the command has not run for it.
+		if !undescribed && p.undescribed(record) {
+			tell("the description is not written")
+			return p.uncertain(record.Commit, tip)
+		}
+		if undescribed {
+			if err := p.describe(ctx, record, result.Number, tip, body); err != nil {
+				tell(err.Error())
+				return p.uncertain(record.Commit, tip)
+			}
+		}
 		return p.published(tip, result.Number)
 	}
 	tell("the pull request is not confirmed")

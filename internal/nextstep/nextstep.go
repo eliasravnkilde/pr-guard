@@ -13,9 +13,12 @@ import (
 )
 
 // Decide returns the first next step of docs/contract.md that applies, or "" if
-// it cannot say. statuses are those of pull.Head. No result, also not "", says
-// that the pull request may be merged.
-func Decide(pull forge.Pull, statuses []forge.Status, reviews []forge.Review, repository config.Repository, now time.Time) string {
+// it cannot say. statuses are those of pull.Head. held says that a hold of the
+// caller is on the pull request. A hold of another owner changes nothing: nothing
+// runs for it, so it ends as ask_maintainer. No result, also not "", says that
+// the pull request may be merged.
+func Decide(pull forge.Pull, statuses []forge.Status, reviews []forge.Review, held bool, repository config.Repository,
+	now time.Time) string {
 	if pull.State != contract.StateOpen {
 		return ""
 	}
@@ -29,17 +32,17 @@ func Decide(pull forge.Pull, statuses []forge.Status, reviews []forge.Review, re
 	// Only required checks and the waiting names count as running: another
 	// entry can stay pending for ever.
 	newest, running, passed := checks.Newest(statuses), false, true
+	late := Late(pull, repository, now)
 	for _, name := range repository.RequiredChecks {
 		entry, found := newest[name]
 		passed = passed && entry.Conclusion == contract.ConclusionSuccess
 		switch {
 		case !found:
-			late := repository.StartLimit > 0 && !pull.Changed.IsZero() && now.Sub(pull.Changed) >= repository.StartLimit
 			running = running || !late
 		case entry.Conclusion == contract.ConclusionFailure && !entry.Unknown:
 			return contract.NextFixChecks
 		default:
-			running = running || runs(entry)
+			running = running || runs(entry) && !(entry.Queued && late)
 		}
 	}
 	// Somebody else is at work on a waiting name, also when a person must act.
@@ -58,6 +61,8 @@ func Decide(pull forge.Pull, statuses []forge.Status, reviews []forge.Review, re
 		}
 	}
 	switch {
+	case held:
+		return contract.NextReleaseHold
 	case running:
 		return contract.NextWait
 	// Without a required check, pr-guard cannot tell that nothing runs. A draft
@@ -66,6 +71,12 @@ func Decide(pull forge.Pull, statuses []forge.Status, reviews []forge.Review, re
 		return ""
 	}
 	return contract.NextAskMaintainer
+}
+
+// Late reports whether a required check that has not started no longer counts
+// as running.
+func Late(pull forge.Pull, repository config.Repository, now time.Time) bool {
+	return repository.StartLimit > 0 && !pull.Changed.IsZero() && now.Sub(pull.Changed) >= repository.StartLimit
 }
 
 // runs reports whether a result of the name of entry still runs.

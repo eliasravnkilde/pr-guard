@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -22,15 +23,22 @@ import (
 )
 
 const (
-	maxSize           = 64 << 10
-	defaultWorkspaces = 20
-	maxWorkspaces     = 1000
+	maxSize                            = 64 << 10
+	defaultArchiveMB, maxArchiveMB     = 64, 1024
+	defaultArchiveDays, maxArchiveDays = 30, 3650
+	defaultWorkspaces                  = 20
+	maxWorkspaces                      = 1000
+	maxRecreatable, maxRecreatablePath = 50, 255
 )
 
 // Config is the content of a valid file.
 type Config struct {
 	// StateDir is a clean absolute path, or empty if the file does not set it.
 	StateDir string
+	// ArchiveLimit is the size of one archive in bytes, and ArchiveAge is how long
+	// it stays.
+	ArchiveLimit int64
+	ArchiveAge   time.Duration
 	// WorkspaceDir is like StateDir and never equal to, inside or around it.
 	WorkspaceDir string
 	Principal    string // An alias, or empty.
@@ -49,13 +57,22 @@ type Repository struct {
 	// Set only with [forge]. Checks are names in Config.Checks, in their order.
 	Checks []string
 	// SecretScan is a name in Checks, SecretScanOff or "": no choice.
-	SecretScan    string
+	SecretScan string
+	// Text is the name in Config.Checks of the command that writes the texts of
+	// a publication, or "": the texts of the caller.
+	Text          string
 	TargetBranch  string // Without "refs/heads/".
 	MaxWorkspaces int
 	// WaitingChecks are names whose pending means that somebody else is at work.
 	WaitingChecks []string
-	// StartLimit is how long a required check may have no entry. 0: no limit.
+	// StartLimit is the time without a change of the pull request after which a
+	// required check that has not started no longer counts as running. 0: no limit.
 	StartLimit time.Duration
+	// Recreatable are names, or paths with "/", of ignored files and directories
+	// that can be created again.
+	Recreatable []string
+	// DeleteLandedBranch lets retire delete the remote branch of landed work.
+	DeleteLandedBranch bool
 }
 
 // A key from the file is shown only in this form. Another one could be a
@@ -104,7 +121,7 @@ func parse(raw []byte) (*Config, error) {
 	case version != int64(1):
 		return nil, errors.New("key version must be the number 1")
 	}
-	if err := knownKeys(doc, "", "version", "state_dir", "workspace_dir", "principal", "forge", "checks", "repositories"); err != nil {
+	if err := knownKeys(doc, "", "version", "state_dir", "workspace_dir", "principal", "archive_limit_mb", "archive_days", "forge", "checks", "repositories"); err != nil {
 		return nil, err
 	}
 	cfg := &Config{}
@@ -119,6 +136,15 @@ func parse(raw []byte) (*Config, error) {
 		(within(cfg.StateDir, cfg.WorkspaceDir) || within(cfg.WorkspaceDir, cfg.StateDir)) {
 		return nil, errors.New("key workspace_dir must not be equal to, inside or around state_dir")
 	}
+	megabytes, err := number(doc, "archive_limit_mb", defaultArchiveMB, maxArchiveMB)
+	if err != nil {
+		return nil, err
+	}
+	days, err := number(doc, "archive_days", defaultArchiveDays, maxArchiveDays)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ArchiveLimit, cfg.ArchiveAge = megabytes<<20, time.Duration(days)*24*time.Hour
 	if value, found := doc["principal"]; found {
 		name, ok := value.(string)
 		if !ok || !contract.IsAlias(name) {
@@ -152,7 +178,7 @@ func parse(raw []byte) (*Config, error) {
 			return nil, errors.New("key repositories must be a list of [[repositories]] tables")
 		}
 		where := fmt.Sprintf(" in entry %d of repositories", i+1)
-		if err := knownKeys(entry, where, "alias", "repository", "required_checks", "checks", "secret_scan", "target_branch", "max_workspaces", "waiting_checks", "start_limit_seconds"); err != nil {
+		if err := knownKeys(entry, where, "alias", "repository", "required_checks", "checks", "secret_scan", "text", "target_branch", "max_workspaces", "waiting_checks", "start_limit_seconds", "recreatable", "delete_landed_branch"); err != nil {
 			return nil, err
 		}
 		alias, ok := entry["alias"].(string)
@@ -167,7 +193,7 @@ func parse(raw []byte) (*Config, error) {
 		seen[alias] = true
 		next := Repository{Alias: alias}
 		if cfg.Forge == nil {
-			for _, key := range []string{"repository", "required_checks", "checks", "secret_scan", "target_branch", "max_workspaces", "waiting_checks", "start_limit_seconds"} {
+			for _, key := range []string{"repository", "required_checks", "checks", "secret_scan", "text", "target_branch", "max_workspaces", "waiting_checks", "start_limit_seconds", "recreatable", "delete_landed_branch"} {
 				if _, found := entry[key]; found {
 					return nil, errors.New("key " + key + where + " needs a [forge] table")
 				}
@@ -214,10 +240,34 @@ func parse(raw []byte) (*Config, error) {
 				}
 				next.MaxWorkspaces = int(number)
 			}
+			if value, found := entry["recreatable"]; found {
+				names, ok := texts(value)
+				if !ok || !isPathList(names) {
+					return nil, errors.New("key recreatable" + where + " must be a list of 1 to 50 different names or relative paths " +
+						"of at most 255 bytes, without wildcards, backslashes, control characters, a / at the start or end, or a . or .. or .git part")
+				}
+				next.Recreatable = names
+			}
+			if err := parseDelete(entry, where, cfg.Forge, &next); err != nil {
+				return nil, err
+			}
 		}
 		cfg.Repositories = append(cfg.Repositories, next)
 	}
 	return cfg, nil
+}
+
+// number returns the value of an optional key that is a number from 1 to most.
+func number(doc map[string]any, key string, standard, most int64) (int64, error) {
+	value, found := doc[key]
+	if !found {
+		return standard, nil
+	}
+	n, ok := value.(int64)
+	if !ok || n < 1 || n > most {
+		return 0, fmt.Errorf("key %s must be a number from 1 to %d", key, most)
+	}
+	return n, nil
 }
 
 // directory returns the value of an optional key that names a directory.
@@ -252,6 +302,21 @@ func IsBranch(name string) bool {
 		}
 	}
 	return true
+}
+
+func isPathList(names []string) bool {
+	for i, name := range names {
+		if len(name) > maxRecreatablePath || slices.Contains(names[:i], name) ||
+			strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || strings.ContainsRune(`\*?[`, r) }) {
+			return false
+		}
+		for part := range strings.SplitSeq(name, "/") {
+			if part == "" || part == "." || part == ".." || strings.EqualFold(part, ".git") {
+				return false
+			}
+		}
+	}
+	return len(names) >= 1 && len(names) <= maxRecreatable
 }
 
 func knownKeys(table map[string]any, where string, known ...string) error {

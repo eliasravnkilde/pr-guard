@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -60,7 +61,7 @@ func short(ctx context.Context, need time.Duration) bool {
 	return ok && time.Until(end) < need
 }
 
-// timed runs one check until reserve before the end of ctx. Its own limit holds
+// timed runs one command until reserve before the end of ctx. Its own limit holds
 // too. It refuses if the check could not run or left less than reserve.
 func timed(ctx context.Context, name string, reserve time.Duration,
 	run func(context.Context) (hook.Result, error)) (hook.Result, error) {
@@ -73,21 +74,27 @@ func timed(ctx context.Context, name string, reserve time.Duration,
 	result, err := run(bounded)
 	// A refusal is more useful than the time.
 	if (err != nil || result.Passed) && ctx.Err() == nil && short(ctx, reserve) {
-		return hook.Result{}, noTime("check " + name)
+		return hook.Result{}, noTime(name)
 	}
 	if err != nil {
 		// The cause can name a path of the directory of the checks.
-		return hook.Result{}, workspace.Hide(ctx, fmt.Errorf("check %s could not run", name), err)
+		return hook.Result{}, workspace.Hide(ctx, fmt.Errorf("%s could not run", name), err)
 	}
 	return result, nil
 }
 
-// Texts are what a publication writes to the forge. An empty one is not there.
-type Texts struct{ Title, Body string }
+// Texts are what a write of pr-guard puts on the forge: the title and body of a
+// publication, or the reason of a hold. An empty one is not there.
+type Texts struct {
+	// Message is the one of a text command. A commit has it, so the checks judge
+	// it again with the commit.
+	Message, Title, Body, Reason string
+}
 
 func (t Texts) list() []hook.Text {
 	var texts []hook.Text
-	for _, text := range []hook.Text{{Field: "title", Content: t.Title}, {Field: "body", Content: t.Body}} {
+	for _, text := range []hook.Text{{Field: "message", Content: t.Message}, {Field: "title", Content: t.Title},
+		{Field: "body", Content: t.Body}, {Field: "reason", Content: t.Reason}} {
 		if text.Content != "" {
 			texts = append(texts, text)
 		}
@@ -100,6 +107,11 @@ func (t Texts) list() []hook.Text {
 // that is off runs nothing. A refusal names the fields that the scan got, never
 // what the command wrote. The scan leaves the time of a push.
 func ScanTexts(ctx context.Context, runner hook.Runner, all []config.Check, repository config.Repository, t Texts) error {
+	return scanTexts(ctx, runner, all, repository, t, pushLimit+2*readLimit)
+}
+
+func scanTexts(ctx context.Context, runner hook.Runner, all []config.Check, repository config.Repository, t Texts,
+	reserve time.Duration) error {
 	checks, _, err := hook.Configured(all, repository)
 	if err != nil {
 		return err
@@ -112,12 +124,11 @@ func ScanTexts(ctx context.Context, runner hook.Runner, all []config.Check, repo
 	if len(texts) == 0 {
 		return nil
 	}
-	reserve := pushLimit + 2*readLimit
 	if short(ctx, reserve) {
 		return noTime("an earlier step")
 	}
 	check := checks[at]
-	result, err := timed(ctx, check.Name, reserve, func(ctx context.Context) (hook.Result, error) {
+	result, err := timed(ctx, "check "+check.Name, reserve, func(ctx context.Context) (hook.Result, error) {
 		return runner.Texts(ctx, check, texts)
 	})
 	if err == nil && !result.Passed {
@@ -149,10 +160,15 @@ type Delivery struct {
 	Expected, Target string
 	Checks           []hook.Check
 	NoChecks         bool // The operator has none. It must say so.
+	// Step is what ran just before Push. A refusal for the time names it.
+	Step string
+	// Created, if it is not nil, is called when the server has confirmed that this
+	// push created the branch. Without the call, that is not proven.
+	Created func()
 }
 
 // Push runs the checks on every commit that is new and pushes the commit, once
-// and without force. It is the only function of the program that pushes.
+// and without force. It is the only function of the program that pushes a commit.
 //
 // Without an error, the returned tip of the remote branch contains the commit.
 // With ErrUnknown, it is what the read after the push saw: a commit,
@@ -168,9 +184,17 @@ func Push(ctx context.Context, d Delivery) (string, error) {
 		!absent && !fullID(d.Expected) || (len(d.Checks) == 0) != d.NoChecks {
 		return "", errDelivery
 	}
+	step := cmp.Or(d.Step, "an earlier step")
+	// Nothing is read for a push that can no longer start.
+	if d.Commit != d.Expected && short(ctx, pushLimit+readLimit) {
+		return "", noTime(step)
+	}
 	// A token that may not write gets this answer before anything is sent. The
 	// read still decides what to say about the branch: it can have the commit of
 	// an earlier push. A token that the forge does not know fails the read too.
+	// What ran before Push used the time only if it left too little already.
+	reserve := pushLimit + 2*readLimit // A read before the push and one after it.
+	spent := short(ctx, reserve)
 	denied := d.Commit != d.Expected && d.Remote.PushDenied(ctx, readLimit)
 	switch err := d.unmoved(ctx); {
 	case denied && errors.Is(err, errRead):
@@ -184,15 +208,15 @@ func Push(ctx context.Context, d Delivery) (string, error) {
 	if d.Commit == d.Expected {
 		return d.Commit, nil
 	}
+	if !spent {
+		step = "the read of the remote branch"
+	}
 	commits, err := d.newCommits(ctx)
 	if err != nil {
 		return "", err
 	}
-	step := "an earlier step"
 	// Without a new commit, every one is on the server already.
 	if len(commits) > 0 {
-		// A read before the push and one after it.
-		reserve := pushLimit + 2*readLimit
 		if short(ctx, reserve) {
 			return "", noTime(step)
 		}
@@ -212,16 +236,13 @@ func Push(ctx context.Context, d Delivery) (string, error) {
 	// decides whether the commit arrived. If it did not, only a status of the
 	// server for this branch proves a refusal, see rejected. Without "+" and
 	// without an option to force, the server takes only a fast-forward.
-	// libcurl sends a request again if a connection that it reused closes without
-	// a reply. With this header no connection is used twice. HTTP/2 ignores the
-	// header, so the push uses HTTP/1.1.
-	env := append(d.Remote.Env(), "GIT_CONFIG_COUNT=4",
-		"GIT_CONFIG_KEY_2=http."+d.Remote.URL+".extraHeader", "GIT_CONFIG_VALUE_2=Connection: close",
-		"GIT_CONFIG_KEY_3=http.version", "GIT_CONFIG_VALUE_3=HTTP/1.1")
-	out, err := d.git(ctx, gitcmd.Command{Env: env, Limit: pushLimit, Keep: d.Hooks.Keep,
+	out, err := d.git(ctx, gitcmd.Command{Env: d.once(), Limit: pushLimit, Keep: d.Hooks.Keep,
 		// Git takes a local ref that is named like the ID before the commit. No
 		// ref name has a "^".
-		Args: []string{"push", "--porcelain", "--quiet", d.Remote.URL, d.Commit + "^{commit}:" + d.ref()}})
+		Args: []string{"push", "--porcelain", d.Remote.URL, d.Commit + "^{commit}:" + d.ref()}})
+	if err == nil && d.Created != nil && d.Expected == contract.TipAbsent && d.created(out) {
+		d.Created()
+	}
 	tip, confirmed := d.confirm(ctx)
 	// tip is d.Expected only if the read worked and found the branch unchanged.
 	if err != nil && confirmed != nil && tip == d.Expected && d.rejected(out) {
@@ -230,19 +251,43 @@ func Push(ctx context.Context, d Delivery) (string, error) {
 	return tip, confirmed
 }
 
+// once is the environment of a push that is sent at most one time. libcurl sends a
+// request again if a connection that it reused closes without a reply. With this
+// header no connection is used twice. HTTP/2 ignores the header, so the push uses
+// HTTP/1.1.
+func (d Delivery) once() []string {
+	return append(d.Remote.Env(), "GIT_CONFIG_COUNT=4",
+		"GIT_CONFIG_KEY_2=http."+d.Remote.URL+".extraHeader", "GIT_CONFIG_VALUE_2=Connection: close",
+		"GIT_CONFIG_KEY_3=http.version", "GIT_CONFIG_VALUE_3=HTTP/1.1")
+}
+
 // rejected reports whether out, of "git push --porcelain", says that the server
 // refused to update the branch of d. Git writes "[remote rejected]" only for the
 // status "ng" that the server sends for a ref. It does not translate the line,
 // and the server cannot add one: its messages go to stderr.
 func (d Delivery) rejected(out string) bool {
+	flag, summary := d.status(out)
+	return flag == "!" && strings.HasPrefix(summary, "[remote rejected] ")
+}
+
+// created reports whether out, of "git push --porcelain", says that the push made
+// the branch of d. Git writes "*" only if the server listed no such branch and then
+// accepted the update. The update says that the branch must not exist, so the
+// server refuses it if another client was faster.
+func (d Delivery) created(out string) bool {
+	flag, _ := d.status(out)
+	return flag == "*"
+}
+
+// status returns the flag and the summary of the branch of d in out, or "".
+func (d Delivery) status(out string) (flag, summary string) {
 	for line := range strings.Lines(out) {
 		f := strings.Split(line, "\t") // Flag, "from:to" and summary.
-		if len(f) == 3 && f[0] == "!" && strings.HasSuffix(f[1], ":"+d.ref()) &&
-			strings.HasPrefix(f[2], "[remote rejected] ") {
-			return true
+		if len(f) == 3 && strings.HasSuffix(f[1], ":"+d.ref()) {
+			return f[0], f[2]
 		}
 	}
-	return false
+	return "", ""
 }
 
 func fullID(id string) bool {
@@ -254,7 +299,7 @@ func fullID(id string) bool {
 func Judge(ctx context.Context, d Delivery) error {
 	// The clone may not have the tip, and newCommits must compare with it.
 	if d.Expected != contract.TipAbsent {
-		if _, err := d.below(ctx, d.Commit, d.Expected); err != nil {
+		if _, err := d.Below(ctx, d.Commit, d.Expected); err != nil {
 			return workspace.Hide(ctx, errRead, err)
 		}
 	}
@@ -272,7 +317,7 @@ func Judge(ctx context.Context, d Delivery) error {
 // judge runs each check once on the commits, and leaves reserve of ctx.
 func (d Delivery) judge(ctx context.Context, commits []string, reserve time.Duration) error {
 	for _, check := range d.Checks {
-		result, err := timed(ctx, check.Name, reserve, func(ctx context.Context) (hook.Result, error) {
+		result, err := timed(ctx, "check "+check.Name, reserve, func(ctx context.Context) (hook.Result, error) {
 			return d.Hooks.Run(ctx, check, commits)
 		})
 		switch {
@@ -344,9 +389,11 @@ func (d Delivery) newCommits(ctx context.Context) ([]string, error) {
 	return strings.Fields(out), nil
 }
 
-// confirm reads the remote branch after a push, also if ctx has ended.
+// confirm reads the remote branch after a push. After a stop of ctx it reads
+// nothing: a stopped process has to end at once. A push starts only if ctx
+// leaves the time of this read.
 func (d Delivery) confirm(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readLimit)
+	ctx, cancel := context.WithTimeout(ctx, readLimit)
 	defer cancel()
 	tip, _, err := d.read(ctx)
 	switch {
@@ -357,19 +404,24 @@ func (d Delivery) confirm(ctx context.Context) (string, error) {
 	case tip == contract.TipAbsent:
 		return tip, ErrUnknown
 	}
-	if found, err := d.below(ctx, d.Commit, tip); err != nil || !found {
+	if found, err := d.Below(ctx, d.Commit, tip); err != nil || !found {
 		return tip, ErrUnknown
 	}
 	return tip, nil
 }
 
-// below reports whether the history of tip, a commit of the remote branch, has
-// the commit. It can be below newer ones. The fetch gets the objects and writes
-// no ref.
-func (d Delivery) below(ctx context.Context, commit, tip string) (bool, error) {
-	if _, err := d.remote(ctx, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-		d.Remote.URL, d.ref()); err != nil {
-		return false, err
+// Below reports whether the history of tip, a commit of the remote branch, has
+// the commit. It can be below newer ones. It fetches only if the clone does not
+// have all of the history of tip. The fetch gets the objects and writes no ref.
+func (d Delivery) Below(ctx context.Context, commit, tip string) (bool, error) {
+	// A fetch that was cut off can leave tip without its parents or files. Like
+	// the check of fetch itself, this walks to the refs of the clone.
+	whole := gitcmd.Command{Args: []string{"rev-list", "--quiet", "--objects", tip, "--not", "--all"}}
+	if _, err := d.git(ctx, whole); err != nil {
+		if _, err := d.remote(ctx, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+			d.Remote.URL, d.ref()); err != nil {
+			return false, err
+		}
 	}
 	return d.contains(ctx, commit, tip)
 }

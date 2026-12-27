@@ -9,9 +9,7 @@ package publish
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -19,7 +17,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/mikomiel/pr-guard/internal/contract"
 	"github.com/mikomiel/pr-guard/internal/gitcmd"
@@ -27,10 +24,10 @@ import (
 )
 
 // ErrStale says that the workspace is not what the snapshot saw.
-var ErrStale = errors.New("the workspace changed after the snapshot")
+var ErrStale = workspace.ErrStale
 
 const (
-	maxFile = 100 << 20 // Bytes. Each file is read into memory.
+	maxFile = workspace.MaxFile
 	zeroID  = "0000000000000000000000000000000000000000"
 )
 
@@ -41,6 +38,12 @@ type Identity struct{ Name, Email string }
 
 func refuse(format string, args ...any) error {
 	return workspace.Refusal(fmt.Sprintf(format, args...))
+}
+
+// Env gives Git the author and the committer of a new commit.
+func Env(author, committer Identity) []string {
+	return []string{"GIT_AUTHOR_NAME=" + author.Name, "GIT_AUTHOR_EMAIL=" + author.Email,
+		"GIT_COMMITTER_NAME=" + committer.Name, "GIT_COMMITTER_EMAIL=" + committer.Email}
 }
 
 // writer runs Git for one publication. temp is a directory outside the
@@ -157,7 +160,7 @@ func (w writer) build(ctx context.Context, req contract.PublishRequest) (draft, 
 			fmt.Fprintf(&lines, "0 %s\t%s\x00", zeroID, name)
 			continue
 		}
-		mode, content, err := read(root, name)
+		mode, content, err := workspace.ReadFile(root, name)
 		if err != nil {
 			return draft{}, err
 		}
@@ -171,7 +174,7 @@ func (w writer) build(ctx context.Context, req contract.PublishRequest) (draft, 
 		}
 		id = strings.TrimSpace(id)
 		if mode != "120000" {
-			left, err := w.leftMarkers(ctx, content, name, named, head, before[name])
+			left, err := w.leftMarkers(ctx, content, name, named, before[name], nil, nil, head)
 			if err != nil {
 				return draft{}, err
 			}
@@ -218,11 +221,14 @@ func (w writer) build(ctx context.Context, req contract.PublishRequest) (draft, 
 	return draft{state.Head, strings.TrimSpace(commit), strings.TrimSpace(branch), before, info}, nil
 }
 
-// leftMarkers reports if a file has a conflict that the commit does not have at a
-// named path. Such a conflict is documentation, also in a copy or in a file that
-// moved. In a file that the index has in conflict, one more loose marker line than
-// the file had is enough.
-func (w writer) leftMarkers(ctx context.Context, content []byte, name string, named []string, head map[string]string, entry string) (bool, error) {
+// leftMarkers reports if a file has a conflict that no parent of the commit has
+// at a named path. Such a conflict is documentation, also in a copy or in a file
+// that moved. In a file that the index has in conflict, one more loose marker
+// line than the file had is enough. entry is what the index has of the file.
+// held is what the hold of a merge has written, or nil: a resolution of it can
+// keep the lines of seven "=" of both sides.
+func (w writer) leftMarkers(ctx context.Context, content []byte, name string, named []string, entry string,
+	seen map[string]markers, held map[string]string, parents ...map[string]string) (bool, error) {
 	found := findMarkers(content)
 	info := strings.Fields(entry) // flag mode id stage
 	if len(info) < 4 || info[3] == "0" {
@@ -231,23 +237,50 @@ func (w writer) leftMarkers(ctx context.Context, content []byte, name string, na
 	if len(found.conflicts) == 0 && len(found.loose) == 0 {
 		return false, nil
 	}
-	loose := map[string]int{}
-	for _, path := range named {
-		info := strings.Fields(head[path])
+	added := !slices.ContainsFunc(parents, func(files map[string]string) bool { return files[name] != "" })
+	read := func(files map[string]string, path string) (markers, error) {
+		info := strings.Fields(files[path])
 		if len(info) != 4 || info[1] == "160000" {
-			continue
+			return markers{}, nil
+		}
+		if had, ok := seen[info[2]]; ok {
+			return had, nil
 		}
 		blob, err := w.git.Run(ctx, gitcmd.Command{Repo: w.repo, Args: []string{"cat-file", "blob", info[2]}, MaxOutput: maxFile})
 		if err != nil {
-			return false, err
+			return markers{}, err
 		}
 		had := findMarkers(blob)
-		maps.DeleteFunc(found.conflicts, func(text string, _ bool) bool { return had.conflicts[text] })
-		if path == name || head[name] == "" { // A new name can be a file that moved.
-			for line, n := range had.loose {
-				loose[line] = max(loose[line], n)
+		if seen != nil {
+			seen[info[2]] = had
+		}
+		return had, nil
+	}
+	loose := map[string]int{}
+	for _, path := range named {
+		own := path == name || added // A new name can be a file that moved.
+		if !own && len(found.conflicts) == 0 {
+			continue // Only a documented conflict can come from another file.
+		}
+		for _, files := range parents {
+			had, err := read(files, path)
+			if err != nil {
+				return false, err
+			}
+			maps.DeleteFunc(found.conflicts, func(text string, _ bool) bool { return had.conflicts[text] })
+			if own {
+				for line, n := range had.loose {
+					loose[line] = max(loose[line], n)
+				}
 			}
 		}
+	}
+	if held != nil {
+		had, err := read(held, name)
+		if err != nil {
+			return false, err
+		}
+		loose["======="] = max(loose["======="], had.spare)
 	}
 	for line, n := range found.loose {
 		if n > loose[line] {
@@ -270,39 +303,4 @@ func sameNames(a, b []string, onlyA, onlyB string) error {
 		}
 	}
 	return nil
-}
-
-// read returns the Git mode and the content of a file, or the target of a link.
-func read(root *os.Root, name string) (string, []byte, error) {
-	info, err := root.Lstat(name)
-	if err != nil {
-		return "", nil, ErrStale
-	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		target, err := root.Readlink(name)
-		if err != nil {
-			return "", nil, ErrStale
-		}
-		return "120000", []byte(target), nil
-	}
-	// Without O_NONBLOCK, a pipe that replaced the file would block.
-	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", nil, ErrStale
-	}
-	defer file.Close()
-	if now, err := file.Stat(); err != nil || !now.Mode().IsRegular() {
-		return "", nil, ErrStale
-	}
-	content, err := io.ReadAll(io.LimitReader(file, maxFile+1))
-	if err != nil {
-		return "", nil, ErrStale
-	}
-	if len(content) > maxFile {
-		return "", nil, refuse("the file is too large: %.200q", name)
-	}
-	if info.Mode()&0o100 != 0 {
-		return "100755", content, nil
-	}
-	return "100644", content, nil
 }

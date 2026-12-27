@@ -22,6 +22,13 @@ var (
 	ErrNoDirectory = errors.New("the workspace has no complete directory")
 	ErrNotHolder   = errors.New("the connection does not hold the workspace")
 	ErrPending     = errors.New("an earlier write to the workspace is unresolved")
+	// ErrResolving is the ErrPending of a merge with conflicts that is held. Only a
+	// resolve ends it.
+	ErrResolving = fmt.Errorf("%w: a merge with conflicts is held", ErrPending)
+	// ErrHeldMerge keeps a program of the operator out: it can commit or change
+	// the index, and then abort cannot bring back what was there.
+	ErrHeldMerge = errors.New("the workspace holds an unfinished merge, which a program could make impossible " +
+		"to abort; end it with resolve first")
 
 	errDamaged = errors.New("a record of a workspace is damaged")
 )
@@ -35,6 +42,9 @@ func load(records *store.Dir, handle string) (record, error) {
 	if !contract.IsAlias(entry.Principal) || !contract.IsAlias(entry.Repository) || !contract.IsCommit(entry.Base) || entry.Created.IsZero() {
 		return record{}, errDamaged
 	}
+	if r := entry.Removal; r != nil && (!entry.Unresolved || entry.Inode == 0 || r.Cleanup && r.Unfinished) {
+		return record{}, errDamaged
+	}
 	for p := entry.Publication; p != nil; p = p.Previous {
 		if p.Request.Snapshot == "" || p.Request.ExpectedTip == "" || (p.Commit != "" || p.Parent != "") && !(contract.IsCommit(p.Commit) && contract.IsCommit(p.Parent)) {
 			return record{}, errDamaged
@@ -43,7 +53,60 @@ func load(records *store.Dir, handle string) (record, error) {
 	if (entry.PullRequest != 0 || entry.Head != "") && (entry.PullRequest < 1 || !contract.IsCommit(entry.Head)) {
 		return record{}, errDamaged
 	}
+	if entry.Merge != nil && !entry.Merge.valid() ||
+		entry.Refreshed != "" && !contract.IsCommit(entry.Refreshed) || entry.Unpushed != "" && !contract.IsCommit(entry.Unpushed) {
+		return record{}, errDamaged
+	}
 	return entry, nil
+}
+
+// commits returns each commit that the record can be the last to name, or empty
+// strings. Base is of the target branch, and Merge stops a removal.
+func (r record) commits() []string {
+	all := []string{r.Unpushed, r.Refreshed, r.Head}
+	for p := r.Publication; p != nil; p = p.Previous {
+		all = append(all, p.Commit) // Parent is below it.
+	}
+	return all
+}
+
+// unresolved reports whether an earlier write has no confirmed end.
+func (r record) unresolved() bool { return r.Unresolved || r.Merge != nil || r.Unpushed != "" }
+
+// holds reports whether a merge with conflicts waits for a resolve. While it
+// moves to a new target tip, it waits for a refresh.
+func (r record) holds() bool { return r.Merge.Waiting() && r.Merge.Next == nil }
+
+// pending is the error of a write that an unfinished one stops.
+func (r record) pending() error {
+	if r.holds() {
+		return ErrResolving
+	}
+	return ErrPending
+}
+
+// OfPull returns a workspace of the principal for this pull request, or "", and
+// whether it holds a merge with conflicts. One that does comes first, and one
+// that is being removed does not count. It takes no lock, and a record that it
+// cannot read says nothing: the workspace can be one of another pull request.
+func OfPull(stateDir, principal, repository string, number int64) (found string, holds bool) {
+	records, err := store.Open(stateDir, recordKind)
+	if err != nil {
+		return "", false
+	}
+	defer records.Close()
+	names, _ := records.Names()
+	for _, handle := range names {
+		entry, err := owned(records, principal, handle)
+		switch {
+		case err != nil || entry.Repository != repository || entry.PullRequest != number:
+		case entry.Merge.Waiting():
+			return handle, true
+		case entry.Removal == nil:
+			found = handle
+		}
+	}
+	return found, false
 }
 
 // owned is load for one principal. It does not tell a foreign workspace from none.
@@ -59,6 +122,17 @@ func owned(records *store.Dir, principal, handle string) (record, error) {
 		return record{}, unavailable(err)
 	}
 	return entry, nil
+}
+
+// Repository returns the alias of the repository of a workspace of the principal.
+func Repository(stateDir, principal, handle string) (string, error) {
+	records, err := store.Open(stateDir, recordKind)
+	if err != nil {
+		return "", unavailable(err)
+	}
+	defer records.Close()
+	entry, err := owned(records, principal, handle)
+	return entry.Repository, err
 }
 
 // unavailableRecord names the record, so that the operator can find it.
@@ -128,6 +202,21 @@ func begin(records *store.Dir, principal, label, handle string) (*turn, error) {
 	return &turn{lock, entry}, nil
 }
 
+// beginWrite is begin for a write, which only the holder can make.
+func beginWrite(records *store.Dir, principal, label, handle string) (*turn, error) {
+	t, err := begin(records, principal, label, handle)
+	switch {
+	case errors.Is(err, ErrHeld):
+		return nil, ErrNotHolder
+	case err != nil:
+		return nil, err
+	case t.entry.Holder != label:
+		t.lock.Close()
+		return nil, ErrNotHolder
+	}
+	return t, nil
+}
+
 // lockOwned takes the lock of a workspace of the principal. The record can
 // change until then, so the caller reads it again under the lock.
 func lockOwned(records *store.Dir, principal, handle string) (*store.Lock, error) {
@@ -161,6 +250,9 @@ func Occupy(stateDir, workspaceDir, principal, handle string) (*store.Lock, stri
 	}
 	path := ""
 	entry, err := owned(records, principal, handle)
+	if err == nil && entry.Merge != nil && entry.Merge.Conflicts != nil {
+		err = ErrHeldMerge
+	}
 	if err == nil {
 		if path = location(workspaceDir, handle, entry); path == "" {
 			err = ErrNoDirectory
@@ -203,7 +295,7 @@ func Claim(stateDir, principal, label, handle string) (contract.Claimed, error) 
 	}
 	return contract.Claimed{
 		Workspace:    contract.Workspace{Repository: t.entry.Repository, Base: t.entry.Base, Handle: handle},
-		LeaseSeconds: int64(leaseTime / time.Second), Unresolved: t.entry.Unresolved, TakenOver: t.entry.TakenOver,
+		LeaseSeconds: int64(leaseTime / time.Second), Unresolved: t.entry.unresolved(), TakenOver: t.entry.TakenOver,
 	}, nil
 }
 
@@ -242,7 +334,7 @@ func Lanes(stateDir, workspaceDir, principal, label string) ([]contract.Lane, er
 			holder = contract.HolderOther
 		}
 		lanes = append(lanes, contract.Lane{Handle: handle, Repository: entry.Repository, Base: entry.Base,
-			CreatedAt: entry.Created.UTC().Format(time.RFC3339), Holder: holder, Unresolved: entry.Unresolved,
+			CreatedAt: entry.Created.UTC().Format(time.RFC3339), Holder: holder, Unresolved: entry.unresolved(),
 			Path: location(workspaceDir, handle, entry), PullRequest: entry.PullRequest, Head: entry.Head})
 	}
 	return lanes, nil
@@ -251,12 +343,12 @@ func Lanes(stateDir, workspaceDir, principal, label string) ([]contract.Lane, er
 // current brings a loaded record up to date for a listing. It saves a lease that
 // had to be cut, and a write that still runs is not reported as unresolved.
 func current(records *store.Dir, handle string, entry record) (record, error) {
-	if !entry.Unresolved && !entry.cut(time.Now()) {
+	if !entry.unresolved() && !entry.cut(time.Now()) {
 		return entry, nil
 	}
 	lock, err := lockShortly(records, handle)
 	if errors.Is(err, store.ErrBusy) {
-		entry.Unresolved = false
+		entry.Unresolved, entry.Merge, entry.Unpushed = false, nil, ""
 		return entry, nil
 	}
 	if err != nil {

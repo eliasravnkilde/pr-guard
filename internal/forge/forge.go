@@ -38,10 +38,57 @@ type Writer interface {
 	// CreatePull returns the number of the new pull request. With ErrUnknown a
 	// number that is not 0 is the one the forge gave, which no read confirmed.
 	CreatePull(ctx context.Context, repo string, pull NewPull) (int64, error)
+	// EditPull with an empty title keeps the title.
 	EditPull(ctx context.Context, repo string, number int64, title, body string) error
 	// AddLabel and RemoveLabel leave the other labels as they are.
 	AddLabel(ctx context.Context, repo string, number int64, name string) error
 	RemoveLabel(ctx context.Context, repo string, number int64, name string) error
+	// Comment adds a comment. Every call adds another one.
+	Comment(ctx context.Context, repo string, number int64, body string) error
+}
+
+// BaseReader reads the pull requests into a branch. Only the Reader of Forgejo is
+// also one.
+type BaseReader interface {
+	// PullsInto returns every open pull request that has the branch base of the
+	// repository as its base, from any head, or an error. It is also an error if
+	// there are more than the driver can read at one moment.
+	PullsInto(ctx context.Context, repo, base string) ([]Pull, error)
+}
+
+// HistoryReader reads what a pull request has had of one label. A Reader of a
+// forge whose writer pr-guard uses for holds is also one. GitHub is not.
+type HistoryReader interface {
+	// History returns the whole answer or an error, also if the answer is larger
+	// than the limit of the driver: then no hold of that pull request can be
+	// placed, checked or released, and a person has to remove the label. name is a
+	// label of the repository.
+	History(ctx context.Context, repo string, number int64, name string) (History, error)
+}
+
+// History is whether a label is on a pull request, when it was put on and taken
+// off, and the comments. Both lists have the oldest first. The label and the
+// lists are read one after the other, so they can disagree.
+type History struct {
+	Present bool
+	// Unusable: AddLabel or RemoveLabel refuses the label, so it cannot be put
+	// on and taken off again.
+	Unusable bool
+	Events   []LabelEvent
+	Comments []Comment
+}
+
+// LabelEvent is one time the label was put on or taken off. IDs are never used
+// again and grow with time. User is the account that did it.
+type LabelEvent struct {
+	ID, User int64
+	Added    bool
+}
+
+// Comment is one comment of a pull request.
+type Comment struct {
+	ID, User int64
+	Body     string
 }
 
 // MaxTitle is in bytes. Forgejo cuts a longer title.
@@ -55,8 +102,9 @@ type NewPull struct{ Head, Base, Title, Body string }
 type Reader interface {
 	Pull(ctx context.Context, repo string, number int64) (Pull, error)
 	// Pulls returns every pull request, in every state, that merges the branch
-	// head of the repository into its branch base. The head of one that is not
-	// open is the commit that it had when it ended.
+	// head of the repository into its branch base, or into any branch if base is
+	// empty. The head of one that is not open is the commit that it had when it
+	// ended.
 	Pulls(ctx context.Context, repo, head, base string) ([]Pull, error)
 	// Statuses returns the entries that count for the commit, in any order. A
 	// driver can leave out an entry that a later one replaces, and can give one
@@ -85,7 +133,7 @@ type Pull struct {
 	// A driver gives Conflict and Changed only if they belong to Head, as far as
 	// its forge can tell: right after a push they can be of the earlier head.
 	Changed time.Time
-	// Title and Body are set by Pulls. Pull of a driver can leave them empty.
+	// Title and Body are set by Pulls and PullsInto. Pull of a driver can leave them empty.
 	Title string
 	Body  string // the description
 }
@@ -134,6 +182,13 @@ type Status struct {
 	Unknown bool
 	// Running: a result of this name still runs, and Conclusion is a worse one.
 	Running bool
+	// Unread is why the driver could not read whether this result must be left
+	// out. It counts, but the next read can change it.
+	Unread error
+	// Queued: Conclusion is pending, and the forge says that no job of this name
+	// has started. False also if it does not say. A JobReader can leave it unset
+	// and say it in Job.
+	Queued bool
 }
 
 // JobReader is a Reader that can say which job wrote an entry and read its log.
@@ -155,4 +210,5 @@ type Job struct {
 	ID, Run, Attempt int64
 	Conclusion       string // a contract.Conclusion constant, or empty
 	Ran              bool   // false: it has no log
+	Queued           bool   // it waits to run, or for another job or a person
 }

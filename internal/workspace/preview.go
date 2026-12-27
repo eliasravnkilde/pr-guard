@@ -14,8 +14,9 @@ import (
 	"github.com/mikomiel/pr-guard/internal/store"
 )
 
-// ErrUnprepared says that the preparation of a workspace has no confirmed end.
-var ErrUnprepared = errors.New("the preparation of the workspace is unresolved")
+// ErrUnprepared says that the preparation or the removal of a workspace has no
+// confirmed end.
+var ErrUnprepared = errors.New("the preparation or removal of the workspace is unresolved")
 
 // ErrOtherHead refuses a HEAD that pr-guard did not make. It names no command: the
 // clone cannot tell where a commit comes from.
@@ -59,6 +60,11 @@ func (r Remote) Tip(ctx context.Context, git *gitcmd.Runner, repo gitcmd.Repo, b
 	return tip, shadowed, nil
 }
 
+// Clone is the private clone of the repository with this alias.
+func Clone(stateDir, repository string) gitcmd.Repo {
+	return gitcmd.Repo{Dir: filepath.Join(stateDir, "clones", repository+".git")}
+}
+
 // View is a workspace that a principal may preview.
 type View struct {
 	Handle, Repository, Base string
@@ -89,13 +95,13 @@ func Look(stateDir, workspaceDir, principal, handle string) (*View, error) {
 		return nil, unavailable(err)
 	}
 	// Only a preparation leaves a record without an inode.
-	if entry.Inode == 0 {
+	if entry.Inode == 0 || entry.Removal != nil {
 		if entry.Unresolved {
 			return nil, ErrUnprepared
 		}
 		return nil, store.ErrBusy // current saw that it still runs.
 	}
-	clone := filepath.Join(stateDir, "clones", entry.Repository+".git")
+	clone := Clone(stateDir, entry.Repository).Dir
 	return &View{Handle: handle, Repository: entry.Repository, Base: entry.Base,
 		Clone: gitcmd.Repo{Dir: clone}, stateDir: stateDir, principal: principal, workspaceDir: workspaceDir, entry: entry,
 		worktree: gitcmd.Repo{Dir: clone, GitDir: filepath.Join(clone, "worktrees", handle), WorkTree: filepath.Join(workspaceDir, handle)}}, nil
@@ -108,16 +114,13 @@ func (v *View) Report(ctx context.Context, git *gitcmd.Runner, tip string, check
 	if err != nil {
 		return contract.Report{}, err
 	}
-	// The content of another commit would not be in changes, but a publication
-	// would send it. A kill can leave HEAD at the publication below the last one.
-	ours := state.Head == v.Base
-	for p := v.entry.Publication; p != nil; p = p.Previous {
-		ours = ours || state.Head == p.Commit
-	}
-	if !ours {
-		return contract.Report{}, ErrOtherHead
-	}
 	requirements := []contract.Requirement{}
+	// The content of another commit is not in changes, so the report names it: the
+	// snapshot also confirms it for a discard. A publication refuses it. A kill can
+	// leave HEAD at the publication below the last one.
+	if !v.Own(state.Head, v.entry.Publication) {
+		requirements = append(requirements, contract.Requirement{Name: otherHead(state.Head), Evidence: "failed"})
+	}
 	for _, name := range checks {
 		requirements = append(requirements, contract.Requirement{Name: name, Evidence: "missing"})
 	}
@@ -126,6 +129,27 @@ func (v *View) Report(ctx context.Context, git *gitcmd.Runner, tip string, check
 		Tip:       tip, Snapshot: state.Snapshot, Changes: state.Changes, Requirements: requirements,
 	}, nil
 }
+
+// otherHead is the requirement that a HEAD fails which pr-guard did not make. It is
+// longer than the name of a check can be, so no check has the same name.
+func otherHead(head string) string {
+	return "HEAD must be a commit that pr-guard made, but it is " + head + ". The changes do not show what is in " +
+		"that commit. publish does not send it, and retire with discard gives it up."
+}
+
+// Own reports whether pr-guard made head the commit of the workspace: the base,
+// the result of the last refresh, also of an interrupted one, or a commit of the
+// publication last.
+func (v *View) Own(head string, last *Pending) bool {
+	own := head == v.Base || head == v.entry.Refreshed || v.entry.Merge != nil && head == v.entry.Merge.Commit
+	for p := last; p != nil; p = p.Previous {
+		own = own || head == p.Commit
+	}
+	return own
+}
+
+// Refreshed is the commit that the last refresh left HEAD at, if it is not Base.
+func (v *View) Refreshed() string { return v.entry.Refreshed }
 
 // Worktree returns the Git directory and the work tree of the workspace, if its
 // directory is still the worktree that was made.

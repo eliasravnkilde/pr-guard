@@ -4,6 +4,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mikomiel/pr-guard/internal/config"
@@ -29,12 +32,15 @@ const writeMarker = "synthetic-write-token"
 type fakePull struct {
 	title, body, branch, head string
 	closed, merged, fork      bool
+	base                      string // "" is main
 }
 
 // publishing is a workspace with one new file, on a server that is Git and a
 // fake Forgejo in one.
 type publishing struct {
 	*fixture
+	// mu is for a request that comes on a new connection after a lost reply.
+	mu                sync.Mutex
 	configuration     string
 	handle, dir, base string
 	pulls             []fakePull
@@ -46,6 +52,23 @@ type publishing struct {
 	denyPush int
 	// unknownWriter answers 401 to every request with the write token.
 	unknownWriter bool
+	// blankCreate creates without the description. edit answers for a change of
+	// a pull request if it is not nil, edits counts the others, and receive for a push. take is the server of Git.
+	blankCreate bool
+	edit        func(apply func(), w http.ResponseWriter)
+	edits       int
+	receive     func(take http.Handler, w http.ResponseWriter, r *http.Request)
+	// more answers the API paths that a publication does not need. It reports
+	// whether it did.
+	more func(w http.ResponseWriter, r *http.Request, path string) bool
+	// stopped leaves every request to Git without a reply, until the client goes away.
+	stopped atomic.Bool
+	// hideBranch fails each read of the branch of the workspace, and only that.
+	// requests counts what reaches the server.
+	hideBranch, hangFetch atomic.Bool
+	requests              atomic.Int64
+	hung                  atomic.Int64 // Requests that got no answer.
+	refuseList            bool         // Of the pull requests.
 }
 
 func newPublishing(t *testing.T) *publishing {
@@ -59,13 +82,35 @@ func newPublishing(t *testing.T) *publishing {
 	backend := &cgi.Handler{Path: bin, Args: []string{"http-backend"},
 		Env: []string{"GIT_PROJECT_ROOT=" + f.root, "GIT_HTTP_EXPORT_ALL=1", "GIT_CONFIG_NOSYSTEM=1"}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.requests.Add(1)
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			f.api(w, r)
 			return
 		}
+		if f.stopped.Load() {
+			f.hung.Add(1)
+			hang(r)
+		}
 		if f.refuseFetch && strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
 			raw, _ := io.ReadAll(r.Body) // ls-remote sends no "command=fetch".
 			if bytes.Contains(raw, []byte("command=fetch")) {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		if f.hangFetch.Load() && strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
+			raw, _ := io.ReadAll(r.Body)
+			if bytes.Contains(raw, []byte("command=fetch")) {
+				f.hung.Add(1)
+				hang(r)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		if f.hideBranch.Load() && strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
+			raw, _ := io.ReadAll(r.Body)
+			// Only ls-remote asks for all refs.
+			if bytes.Contains(raw, []byte("command=ls-refs")) && !bytes.Contains(raw, []byte("ref-prefix")) {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -85,6 +130,10 @@ func newPublishing(t *testing.T) *publishing {
 				return
 			}
 			f.pushes++
+			if f.receive != nil {
+				f.receive(backend, w, r)
+				return
+			}
 		}
 		backend.ServeHTTP(w, r)
 	}))
@@ -156,7 +205,10 @@ func (f *publishing) entry(i int) map[string]any {
 	if p.closed {
 		state = "closed"
 	}
-	ref, from := p.branch, repo
+	ref, from, base := p.branch, repo, p.base
+	if base == "" {
+		base = "main"
+	}
 	if head == "" { // As Forgejo answers for a deleted branch.
 		head, ref = p.head, "refs/pull/"+strconv.Itoa(i+1)+"/head"
 	}
@@ -165,10 +217,12 @@ func (f *publishing) entry(i int) map[string]any {
 	}
 	return map[string]any{"number": i + 1, "state": state, "merged": p.merged, "draft": false, "title": p.title, "body": p.body,
 		"head": map[string]any{"label": p.branch, "ref": ref, "sha": head, "repo": from},
-		"base": map[string]any{"ref": "main", "repo": repo}}
+		"base": map[string]any{"ref": base, "repo": repo}}
 }
 
 func (f *publishing) api(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	token := "token " + marker
 	if r.Method != http.MethodGet {
 		token = "token " + writeMarker
@@ -179,6 +233,8 @@ func (f *publishing) api(w http.ResponseWriter, r *http.Request) {
 	case r.Header.Get("Authorization") != token || !found:
 		w.WriteHeader(http.StatusUnauthorized)
 		return
+	case f.more != nil && f.more(w, r, path):
+		return
 	case r.Method == http.MethodPost && path == "pulls":
 		var in map[string]string
 		raw, _ := io.ReadAll(r.Body)
@@ -186,12 +242,39 @@ func (f *publishing) api(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if f.blankCreate {
+			in["body"] = ""
+		}
 		f.pulls = append(f.pulls, fakePull{title: in["title"], body: in["body"], branch: in["head"], head: f.remote()})
 		if f.loseCreate {
 			panic(http.ErrAbortHandler)
 		}
 		w.WriteHeader(http.StatusCreated)
 		answer = f.entry(len(f.pulls) - 1)
+	case r.Method == http.MethodPatch:
+		n, _ := strconv.Atoi(strings.TrimPrefix(path, "pulls/"))
+		var in map[string]string
+		if json.NewDecoder(r.Body).Decode(&in) != nil || n < 1 || n > len(f.pulls) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		apply := func() {
+			if title := in["title"]; title != "" { // Forgejo ignores an empty one.
+				f.pulls[n-1].title = title
+			}
+			f.pulls[n-1].body = in["body"]
+		}
+		if f.edit != nil {
+			f.edit(apply, w)
+			return
+		}
+		f.edits++
+		apply()
+		w.WriteHeader(http.StatusCreated)
+		answer = f.entry(n - 1)
+	case path == "pulls" && f.refuseList:
+		w.WriteHeader(http.StatusInternalServerError)
+		return
 	case path == "pulls":
 		list := []any{}
 		for i := range f.pulls {
@@ -216,7 +299,7 @@ func (f *publishing) api(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(answer)
 }
 
-// snapshot is that of the workspace for a tip, also where preview refuses.
+// snapshot is that of the workspace for any tip.
 func (f *publishing) snapshot(tip string) string {
 	f.t.Helper()
 	bin, err := exec.LookPath("git")
@@ -302,6 +385,9 @@ func TestPublish(t *testing.T) {
 	f := newPublishing(t)
 	r := f.request()
 	f.published(f.publish("one", r))
+	if parent, main := f.out("-C", f.dir, "rev-parse", "HEAD^"), f.out("-C", "owner/name.git", "rev-parse", "main"); parent != f.base || main != f.base {
+		t.Error("the parent or the target branch:", parent, main)
+	}
 	if got := f.out("-C", f.dir, "log", "-1", "--format=%an <%ae>|%cn|%B"); got !=
 		"agent <agent@pr-guard.invalid>|agent|Add a file\n\nBecause." {
 		t.Errorf("%q", got)
@@ -405,13 +491,23 @@ func TestPublishRefused(t *testing.T) {
 		f.nothing(f.publish("one", f.request()), reply)
 	}
 
+	// Without a record, empty paths do not confirm an open pull request either.
 	f.put(filepath.Join(f.dir, "a.txt"), "content\n")
+	f.pulls = []fakePull{{branch: f.handle, head: other}}
+	f.nothing(f.publish("one", finishing(f.request())), `"requirements_not_met"`, "no record")
+
 	f.pulls = []fakePull{{branch: f.handle, head: other}, {branch: f.handle, head: other}}
 	f.nothing(f.publish("one", f.request()), `"ambiguous_match","field":"handle"`)
 }
 
 // stop publishes and ends the process behind one step, as a kill does.
 func (f *publishing) stop(at string, r contract.PublishRequest) {
+	f.t.Helper()
+	f.interrupt(at, func() { f.publish("one", r) })
+}
+
+// interrupt ends act behind one step.
+func (f *publishing) interrupt(at string, act func()) {
 	f.t.Helper()
 	publishStep = func(name string) {
 		if name == at {
@@ -424,7 +520,7 @@ func (f *publishing) stop(at string, r contract.PublishRequest) {
 			f.t.Fatal("did not stop at", at)
 		}
 	}()
-	f.publish("one", r)
+	act()
 }
 
 func TestPublishStopped(t *testing.T) {
@@ -453,6 +549,29 @@ func TestPublishStopped(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPublishOutOfTimeAfterCommit(t *testing.T) {
+	f := newPublishing(t)
+	t.Cleanup(func() { afterCommit = func(ctx context.Context) context.Context { return ctx } })
+	afterCommit = func(ctx context.Context) context.Context {
+		ctx, cancel := context.WithTimeout(ctx, config.PushLimit)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	r := f.request()
+	want(t, f.publish("one", r), `"reason":"backend_unavailable"`, "not enough time", ": the commit used it",
+		"Publish it with empty paths")
+	want(t, f.lanes(), `"unresolved":true`)
+	if f.commits() != "1" || f.pushes != 0 {
+		t.Error(f.commits(), f.pushes)
+	}
+	// The way that the answer names works.
+	afterCommit = func(ctx context.Context) context.Context { return ctx }
+	f.published(f.publish("one", finishing(r)))
+	if f.commits() != "1" || f.pushes != 1 {
+		t.Error(f.commits(), f.pushes)
 	}
 }
 
@@ -489,7 +608,9 @@ func TestPublishLostPush(t *testing.T) {
 func TestPublishLostCreate(t *testing.T) {
 	f := newPublishing(t)
 	f.loseCreate = true
-	f.published(f.publish("one", f.request())) // A read finds it.
+	r := f.request()
+	f.published(f.publish("one", r)) // A read finds it.
+	f.published(f.publish("one", r))
 }
 
 func TestPublishBranchMovedAfterCommit(t *testing.T) {
@@ -622,6 +743,10 @@ func TestPublishHeadNotMoved(t *testing.T) {
 		t.Error(got)
 	}
 	f.nothing(got)
+	if err := os.Remove(lock + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	f.published(f.publish("one", r))
 }
 
 // A branch with more than the commit is not the publication.
@@ -720,12 +845,24 @@ func TestPublishOnOtherHead(t *testing.T) {
 	head := f.remote()
 	f.out("-C", f.dir, "-c", "user.name=a", "-c", "user.email=a@example.com",
 		"commit", "-q", "--allow-empty", "-m", "own")
-	const other = "HEAD is not the commit"
-	want(t, call(t, f.loaded(), "one", "preview", `{"handle":"`+f.handle+`"}`), other)
 	f.put(filepath.Join(f.dir, "a.txt"), "more\n")
-	r := contract.PublishRequest{Handle: f.handle, Base: f.base, ExpectedTip: head, Snapshot: f.snapshot(head),
-		Paths: []string{"a.txt"}, Title: "Change the file"}
-	want(t, f.publish("one", r), other)
+	r := f.request() // With the snapshot of a preview.
+	want(t, f.publish("one", r), "HEAD is not the commit")
+	want(t, f.publish("one", finishing(r)), "is not the recorded one")
+	if f.remote() != head || f.pushes != 1 {
+		t.Error("pushed", f.remote(), f.pushes)
+	}
+
+	// Below it, an unfinished publication is finished without it.
+	f = newPublishing(t)
+	f.stop("committed", f.request())
+	head = f.head()
+	f.git("-C", f.dir, "-c", "user.name=a", "-c", "user.email=a@example.invalid",
+		"commit", "-q", "--allow-empty", "-m", "own")
+	want(t, f.publish("one", finishing(f.request())), `"outcome":"ok"`, `"commit":"`+head+`"`)
+	if f.remote() != head {
+		t.Error("another commit is on the branch", f.remote())
+	}
 }
 
 // No commit is made while another ref can take the place of the branch.

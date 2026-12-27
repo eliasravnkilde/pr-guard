@@ -1,8 +1,9 @@
 # What the built-in backend protects
 
 Status: experimental. The backend reads pull requests and checks with a read token,
-and creates, lists, claims and previews workspaces of a Forgejo repository. A preview
-reads one branch with that token. It publishes from a workspace with the write token. The
+and creates, lists, claims, previews and retires workspaces of a Forgejo repository. A preview
+reads one branch with that token. It publishes from a workspace, and pushes a refreshed
+one, with the write token and places and releases [holds](../cli.md#holds) with it. The
 rest is planned in [#106](https://github.com/mikomiel/pr-guard/issues/106). This page
 states its limits
 ([#107](https://github.com/mikomiel/pr-guard/issues/107)), so that you can decide
@@ -100,6 +101,9 @@ The operator names the check commands. A client cannot choose one or add argumen
 pr-guard runs one without a shell, outside the workspace, with a small
 environment and no forge token, and gives it the exact bytes of the Git objects.
 Before a push, the checks run on every new commit.
+A [text command](../cli.md#text-command) runs in the same way and with the same rights.
+It gets texts that the agent wrote, and the secret scan judges what it writes before
+pr-guard uses it.
 
 **This is not a sandbox.** A check runs operator code on content that an agent
 wrote. Running tests executes that content. It then can read every file that the

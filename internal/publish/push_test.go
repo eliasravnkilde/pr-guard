@@ -51,6 +51,7 @@ type pushFixture struct {
 	backend   http.Handler
 	handler   http.Handler // The server: the token, the counter and the backend.
 	down      atomic.Bool
+	slow      atomic.Int64 // A delay of each request, as a time.Duration.
 	// denyPush answers 403 to the request for the refs of a push. gitOnly answers
 	// it to every client that is not Git.
 	denyPush, gitOnly bool
@@ -81,6 +82,7 @@ func newPush(t *testing.T) *pushFixture {
 	f.receive = f.backend.ServeHTTP
 	f.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.sync.Load()
+		time.Sleep(time.Duration(f.slow.Load()))
 		switch {
 		case r.Header.Get("Authorization") != "Basic "+pushHeader || strings.Contains(r.URL.String(), pushToken):
 			w.WriteHeader(http.StatusUnauthorized)
@@ -282,7 +284,7 @@ func TestPush(t *testing.T) {
 	}))
 	// Only the push holds the lock file.
 	for line := range strings.Lines(string(log)) {
-		if strings.HasPrefix(line, "kept ") != strings.Contains(line, " push --porcelain --quiet ") {
+		if strings.HasPrefix(line, "kept ") != strings.Contains(line, " push --porcelain ") {
 			t.Error("lock file:", line)
 		}
 	}
@@ -672,6 +674,18 @@ func TestPushNamesTheStepThatUsedTheTime(t *testing.T) {
 	f.d.Checks, f.d.NoChecks = nil, true
 	expect(reserve-time.Second, "an earlier step")
 	f.d.Checks, f.d.NoChecks = checks, false
+	// Nothing is read or checked for a push that cannot start.
+	f.d.Step = "the commit"
+	f.down.Store(true)
+	expect(pushLimit+readLimit-time.Second, "the commit")
+	f.down.Store(false)
+	// Slow reads of the remote branch use the time, unless the commit left too
+	// little for the checks already.
+	expect(reserve-time.Second, "the commit")
+	f.slow.Store(int64(time.Second))
+	expect(reserve+2*time.Second, "the read of the remote branch")
+	f.slow.Store(0)
+	f.d.Step = ""
 	// The check is cut before the reserve, long before its own limit.
 	f.check("sleep 60")
 	start := time.Now()
@@ -755,13 +769,13 @@ func TestPushResult(t *testing.T) {
 		}, tip: func(*pushFixture) string { return "" }, want: ErrUnknown},
 		"stopped after the server took it": {arrange: func(f *pushFixture, cancel context.CancelFunc) {
 			f.receive = f.abort(cancel)
-		}, tip: pushed},
+		}, tip: func(*pushFixture) string { return "" }, want: ErrUnknown},
 		"stopped before the server took it": {arrange: func(f *pushFixture, cancel context.CancelFunc) {
 			f.receive = func(http.ResponseWriter, *http.Request) {
 				cancel()
 				panic(http.ErrAbortHandler)
 			}
-		}, tip: absent, want: ErrUnknown, missing: true},
+		}, tip: func(*pushFixture) string { return "" }, want: ErrUnknown, missing: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newPush(t)
@@ -785,6 +799,39 @@ func TestPushResult(t *testing.T) {
 			}
 			if test.missing && f.onServer("topic") == f.d.Commit {
 				t.Error("the commit is on the server")
+			}
+		})
+	}
+}
+
+// Only the reply of the server proves who made the branch, not what a read finds.
+func TestPushCreated(t *testing.T) {
+	for name, test := range map[string]struct {
+		arrange func(f *pushFixture)
+		want    int
+	}{
+		"a new branch": {func(*pushFixture) {}, 1},
+		"an existing branch": {func(f *pushFixture) {
+			f.publish(f.base, "topic")
+			f.d.Expected = f.base
+		}, 0},
+		"another client makes the branch before the push": {func(f *pushFixture) {
+			f.advertise = func() { f.git(f.server, "update-ref", "refs/heads/topic", f.base) }
+		}, 0},
+		"lost reply": {func(f *pushFixture) { f.receive = f.abort(func() {}) }, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPush(t)
+			f.d.Commit = f.commit("b", "two\n")
+			f.fetch()
+			test.arrange(f)
+			created := 0
+			f.d.Created = func() { created++ }
+			f.sync.Store(true)
+			f.push(t.Context(), f.d.Commit, nil)
+			f.sync.Load()
+			if created != test.want || f.pushes.Load() != 1 {
+				t.Errorf("created %d times in %d pushes, want %d", created, f.pushes.Load(), test.want)
 			}
 		})
 	}

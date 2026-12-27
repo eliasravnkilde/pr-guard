@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -49,13 +50,20 @@ func TestChecks(t *testing.T) {
 		}
 	}
 
+	// 180 seconds: each check twice and the scan three times.
+	full := check("scan", "") + check("other", "timeout_seconds=45") + repository("checks=[\"scan\",\"other\"]\nsecret_scan=\"scan\"")
+	if _, err := Load(write(t, withForge+full)); err != nil {
+		t.Errorf("the whole time of the checks: %v", err)
+	}
+
 	const (
 		name    = `key name in entry 1 of checks must be a check name of 1 to 100 printable characters, without space at the start or end, and not "off"`
 		absent  = "key command in entry 1 of checks must be a list of arguments that starts with the absolute path of a program"
-		timeout = "key timeout_seconds in entry 1 of checks must be a number from 1 to 120"
+		timeout = "key timeout_seconds in entry 1 of checks must be a number from 1 to 90"
 		names   = "key checks in entry 1 of repositories must be a list of different names from [[checks]]"
 		scan    = `key secret_scan in entry 1 of repositories must be "off" or one of the names in checks of this entry`
-		tooLong = "key checks in entry 1 of repositories: the time limits, with that of secret_scan twice, add up to more than 120 seconds"
+		tooLong = "key checks in entry 1 of repositories: one publication can run each check twice and secret_scan three times; " +
+			"counted so, the time limits add up to more than 180 seconds"
 	)
 	for content, want := range map[string]string{
 		check("a", "fast=true"):                                             "unknown key fast in entry 1 of checks",
@@ -76,7 +84,7 @@ func TestChecks(t *testing.T) {
 		"[[checks]]\nname=\"a\"\ncommand=[\"m\"]":                           absent,
 		"[[checks]]\nname=\"a\"\ncommand=[" + quoted + ",\"\\u0000\"]":      absent,
 		check("a", "timeout_seconds=0"):                                     timeout,
-		check("a", "timeout_seconds=121"):                                   timeout,
+		check("a", "timeout_seconds=91"):                                    timeout,
 		check("a", `timeout_seconds="marker"`):                              timeout,
 		two + repository(`checks="secrets"`):                                names,
 		two + repository(`checks=["marker"]`):                               names,
@@ -86,9 +94,10 @@ func TestChecks(t *testing.T) {
 		two + repository("checks=[\"rules\"]\nsecret_scan=\"secrets\""):     scan,
 		two + repository(`secret_scan="Off"`):                               scan,
 		two + repository("secret_scan=true"):                                scan,
-		// 121 seconds: once without a scan, and with the scan counted twice.
-		two + check("more", "timeout_seconds=61") + repository("checks=[\"secrets\",\"rules\",\"more\"]\nsecret_scan=\"off\""): tooLong,
-		two + repository("checks=[\"secrets\",\"rules\",\"unused\"]\nsecret_scan=\"rules\""):                                   tooLong,
+		// 182 seconds without a scan, and 181 with the scan counted three times.
+		two + check("more", "timeout_seconds=31") + repository("checks=[\"secrets\",\"rules\",\"more\"]\nsecret_scan=\"off\""): tooLong,
+		check("scan", "timeout_seconds=31") + check("other", "timeout_seconds=44") +
+			repository("checks=[\"scan\",\"other\"]\nsecret_scan=\"scan\""): tooLong,
 	} {
 		cfg, err := Load(write(t, withForge+content))
 		if cfg != nil || err == nil || err.Error() != want {
@@ -145,5 +154,37 @@ func TestWaiting(t *testing.T) {
 		if err == nil || err.Error() != "key "+name+" in entry 1 of repositories needs a [forge] table" {
 			t.Errorf("%s: %v", line, err)
 		}
+	}
+}
+
+func TestRecreatable(t *testing.T) {
+	const entry = "[[repositories]]\nalias=\"a\"\nrepository=\"o/n\"\nrecreatable="
+	long := strings.Repeat("x", 255)
+	cfg, err := Load(write(t, withForge+entry+`["node_modules", ".venv", "build/out", "a b", "`+long+`"]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Repositories[0].Recreatable; !reflect.DeepEqual(got, []string{"node_modules", ".venv", "build/out", "a b", long}) {
+		t.Errorf("%q", got)
+	}
+	many := make([]string, 51)
+	for i := range many {
+		many[i] = fmt.Sprintf("%q", fmt.Sprint(i))
+	}
+	if _, err := Load(write(t, withForge+entry+"["+strings.Join(many[:50], ",")+"]")); err != nil {
+		t.Error("50 entries:", err)
+	}
+	const want = "key recreatable in entry 1 of repositories must be a list of 1 to 50 different names or relative paths " +
+		"of at most 255 bytes, without wildcards, backslashes, control characters, a / at the start or end, or a . or .. or .git part"
+	for _, value := range []string{`"marker"`, `[1]`, `[]`, `[""]`, `["/a"]`, `["a/"]`, `["a//b"]`, `["."]`, `["./a"]`, `["a/../b"]`,
+		`[".git"]`, `["a/.GIT/b"]`, `["a*"]`, `["a?"]`, `["[a]"]`, `["a\\b"]`, `["a\nb"]`, `["a\u007fb"]`, `["a","b","a"]`,
+		`["` + long + `x"]`, "[" + strings.Join(many, ",") + "]"} {
+		if cfg, err := Load(write(t, withForge+entry+value)); cfg != nil || err == nil || err.Error() != want {
+			t.Errorf("%s: %+v, %v", value, cfg, err)
+		}
+	}
+	_, err = Load(write(t, "version=1\n[[repositories]]\nalias=\"a\"\nrecreatable=[\"a\"]"))
+	if err == nil || err.Error() != "key recreatable in entry 1 of repositories needs a [forge] table" {
+		t.Error(err)
 	}
 }

@@ -48,7 +48,10 @@ type Client struct {
 	http  *http.Client
 }
 
-var _ forge.Reader = (*Client)(nil)
+var (
+	_ forge.Reader     = (*Client)(nil)
+	_ forge.BaseReader = (*Client)(nil)
+)
 
 // New checks the address and the token. It sends no request.
 func New(base, secret string) (*Client, error) {
@@ -156,7 +159,7 @@ func (e pullEntry) pull() (forge.Pull, bool) {
 func (c *Client) Pulls(ctx context.Context, repo, head, base string) ([]forge.Pull, error) {
 	const what = "pull requests"
 	parts, err := split(repo)
-	if err != nil || head == "" || base == "" {
+	if err != nil || head == "" {
 		return nil, errors.New("read pull requests: bad repository name or branch")
 	}
 	path := c.base.JoinPath("api/v1/repos", parts[0], parts[1], "pulls")
@@ -194,7 +197,7 @@ func (c *Client) Pulls(ctx context.Context, repo, head, base string) ([]forge.Pu
 			continue
 		}
 		// Ref is "refs/pull/<n>/head" once the branch is deleted.
-		if e.Head.Label != head && e.Head.Ref != head || e.Base.Ref != base || !e.Head.in(repo) || !e.Base.in(repo) {
+		if e.Head.Label != head && e.Head.Ref != head || base != "" && e.Base.Ref != base || !e.Head.in(repo) || !e.Base.in(repo) {
 			continue
 		}
 		pull, ok := e.pull()
@@ -209,6 +212,49 @@ func (c *Client) Pulls(ctx context.Context, repo, head, base string) ([]forge.Pu
 			}
 		}
 		found = append(found, pull)
+	}
+	return found, nil
+}
+
+// PullsInto reads the open pull requests into base with one request: a read in
+// pages can lose a row without a change of the count. More than one page of them
+// is an error. A server can ignore the base filter, so each entry is compared
+// again.
+func (c *Client) PullsInto(ctx context.Context, repo, base string) ([]forge.Pull, error) {
+	const what = "pull requests into a branch"
+	parts, err := split(repo)
+	if err != nil || base == "" {
+		return nil, errors.New("read " + what + ": bad repository name or branch")
+	}
+	path := c.base.JoinPath("api/v1/repos", parts[0], parts[1], "pulls")
+	path.RawQuery = url.Values{"state": {"open"}, "base": {base},
+		"page": {"1"}, "limit": {strconv.Itoa(pageSize)}}.Encode()
+	var reply *[]*pullEntry
+	header, err := c.get(ctx, what, path, &reply)
+	if err != nil {
+		return nil, err
+	}
+	invalid := fmt.Errorf("read %s: %w", what, forge.ErrInvalid)
+	// The server can give smaller pages than asked: only the count shows that
+	// this is the whole list.
+	if reply == nil || header.Get("X-Total-Count") != strconv.Itoa(len(*reply)) {
+		return nil, invalid
+	}
+	var found []forge.Pull
+	for _, e := range *reply {
+		if e == nil || e.Base.Ref == "" {
+			return nil, invalid
+		}
+		if e.Base.Ref != base {
+			continue
+		}
+		pull, ok := e.pull()
+		if !ok {
+			return nil, invalid
+		}
+		if pull.State == contract.StateOpen {
+			found = append(found, pull)
+		}
 	}
 	return found, nil
 }
@@ -235,7 +281,8 @@ func (c *Client) pullRef(ctx context.Context, parts []string, number int64) (str
 	return "", fmt.Errorf("read %s: %w", what, forge.ErrInvalid)
 }
 
-// Statuses reads all pages of the entries of a commit.
+// Statuses reads all pages of the entries of a commit, and leaves out the
+// skipped ones that only the closing of a pull request wrote over a result.
 func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Status, error) {
 	const what = "statuses"
 	parts, err := split(repo)
@@ -243,7 +290,7 @@ func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Sta
 		return nil, errors.New("read statuses: bad repository name or commit ID")
 	}
 	path := c.base.JoinPath("api/v1/repos", parts[0], parts[1], "statuses", commit)
-	return readAll(what, ascending, func(page int) ([]forge.Status, string, error) {
+	entries, err := readAll(what, ascending, func(page int) ([]forge.Status, string, error) {
 		// Without page, Forgejo ignores limit. highestindex is ascending id.
 		path.RawQuery = fmt.Sprintf("sort=highestindex&page=%d&limit=%d", page, pageSize)
 		var reply *[]struct {
@@ -278,6 +325,10 @@ func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Sta
 		}
 		return rows, header.Get("X-Total-Count"), nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return c.dropClosing(ctx, parts, commit, entries), nil
 }
 
 // Reviews reads the reviews of a pull request with one request. A read in pages

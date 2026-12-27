@@ -51,7 +51,7 @@ func answer(data contract.Payload, err error) contract.Response {
 		return refused(contract.StaleRevision, "base")
 	case errors.Is(err, workspace.ErrLimit):
 		return refused(contract.RequirementsNotMet, "", contract.ProblemEntry{Field: "repository",
-			Message: "The repository has as many workspaces as max_workspaces allows. Ask the operator."})
+			Message: "The repository has as many workspaces as max_workspaces allows. Retire a workspace that is no longer needed, or ask the operator."})
 	case errors.Is(err, workspace.ErrUnknown):
 		return refused(contract.UnknownWorkspace, "")
 	case errors.Is(err, workspace.ErrHeld):
@@ -60,6 +60,19 @@ func answer(data contract.Payload, err error) contract.Response {
 		return refused(contract.Busy, "")
 	}
 	return refuse(err.Error()) // The errors of workspace hold nothing private.
+}
+
+// newGit finds git. Its errors hold no path.
+func newGit() (*gitcmd.Runner, error) {
+	path, err := exec.LookPath("git")
+	if err != nil {
+		return nil, errors.New("cannot find git")
+	}
+	git, err := gitcmd.New(path)
+	if err != nil {
+		return nil, errors.New("cannot run git")
+	}
+	return git, nil
 }
 
 func prepare(ctx context.Context, cfg *config.Config, req request) (contract.Response, error) {
@@ -83,13 +96,9 @@ func prepare(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	if refusal != nil {
 		return *refusal, nil
 	}
-	path, err := exec.LookPath("git")
+	git, err := newGit()
 	if err != nil {
-		return refuse("cannot find git"), nil
-	}
-	git, err := gitcmd.New(path)
-	if err != nil {
-		return refuse("cannot run git"), nil
+		return refuse(err.Error()), nil
 	}
 	token, err := secret.Read(ctx, cfg.Forge.Token)
 	if err != nil {
@@ -104,7 +113,7 @@ func prepare(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	return answer(workspace.Create(ctx, git, setup, req.Session, args.Base)), nil
 }
 
-func claim(_ context.Context, cfg *config.Config, req request) (contract.Response, error) {
+func claim(ctx context.Context, cfg *config.Config, req request) (contract.Response, error) {
 	var args struct {
 		Handle string `json:"handle"`
 	}
@@ -114,7 +123,11 @@ func claim(_ context.Context, cfg *config.Config, req request) (contract.Respons
 	if cfg.StateDir == "" || cfg.Principal == "" {
 		return refuse("claim needs state_dir and principal"), nil
 	}
-	return answer(workspace.Claim(cfg.StateDir, cfg.Principal, req.Session, args.Handle)), nil
+	claimed, err := workspace.Claim(cfg.StateDir, cfg.Principal, req.Session, args.Handle)
+	if err == nil && claimed.Unresolved && settleClaimed(ctx, cfg, req.Session, args.Handle) {
+		claimed.Unresolved = false
+	}
+	return answer(claimed, err), nil
 }
 
 // release has no data and is not a tool: the adapter sends it.

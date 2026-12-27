@@ -58,12 +58,12 @@ func waitEvent(ctx context.Context, cfg *config.Config, req request) (contract.R
 	if err != nil {
 		return unavailable, nil
 	}
-	return await(ctx, reader, repository, token, args, end), nil
+	return await(ctx, cfg, reader, repository, token, args, end), nil
 }
 
 // await reads until it has an event or end has passed. A read that fails is
 // tried again, and is never an event.
-func await(ctx context.Context, reader forge.Reader, repository config.Repository, token secret.Token,
+func await(ctx context.Context, cfg *config.Config, reader forge.Reader, repository config.Repository, token secret.Token,
 	args waitArguments, end time.Time) contract.Response {
 	// Only a JobReader can name the run and the attempt of a result. Without
 	// one there is no ci_completed, and so no cursor.
@@ -92,7 +92,7 @@ func await(ctx context.Context, reader forge.Reader, repository config.Repositor
 				return unknownCursor
 			}
 			if args.Until == contract.UntilSettled {
-				settled, err = isSettled(ctx, reader, repository, pull, rev, token)
+				settled, err = isSettled(ctx, cfg, reader, repository, pull, rev, token)
 			} else {
 				done, err = completed(ctx, jobReader, repository, rev, args.After)
 				// A result that was not read is not one that is not there.
@@ -134,13 +134,13 @@ func await(ctx context.Context, reader forge.Reader, repository config.Repositor
 
 // isSettled reports whether the pull request is not open, or its next step is
 // known and is not wait.
-func isSettled(ctx context.Context, reader forge.Reader, repository config.Repository, pull forge.Pull,
+func isSettled(ctx context.Context, cfg *config.Config, reader forge.Reader, repository config.Repository, pull forge.Pull,
 	rev contract.Revision, token secret.Token) (bool, error) {
 	if pull.State != contract.StateOpen {
 		return true, nil
 	}
-	state, err := pullState(ctx, reader, repository, pull, rev, token)
-	return state.NextStep != "" && state.NextStep != contract.NextWait, err
+	state, err := pullState(ctx, cfg, reader, repository, pull, rev, token)
+	return err == nil && state.NextStep != "" && state.NextStep != contract.NextWait, err
 }
 
 // A cursor is the ID of the status entry that ended a job, below a mark of the
@@ -170,8 +170,16 @@ func completed(ctx context.Context, reader forge.JobReader, repository config.Re
 	if err != nil {
 		return nil, err
 	}
+	newest := checks.Newest(entries)
+	// An older result can take the place of this one on the next read, and a
+	// later event would move the cursor past it.
+	for _, entry := range newest {
+		if entry.Unread != nil {
+			return nil, entry.Unread
+		}
+	}
 	var ended []forge.Status
-	for _, entry := range checks.Newest(entries) {
+	for _, entry := range newest {
 		if entry.ID > after&maxEntry && entry.Conclusion != contract.ConclusionPending {
 			ended = append(ended, entry)
 		}

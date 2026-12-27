@@ -22,7 +22,7 @@ const (
 func TestForge(t *testing.T) {
 	cfg, err := Load(write(t, head+kind+at+token+entry+repo+"required_checks = [\"CI / test (pull_request)\"]\n"+
 		"[[repositories]]\nalias = \"other\"\nrepository = \"Owner_1/.name-2\"\n"))
-	want := &Config{
+	want := &Config{ArchiveLimit: 64 << 20, ArchiveAge: 30 * 24 * time.Hour,
 		Forge: &Forge{Kind: "forgejo", URL: "https://forge.example", Token: secret.Source{File: "/synthetic/token"}},
 		Repositories: []Repository{
 			{Alias: "sample", Repository: "owner/name", RequiredChecks: []string{"CI / test (pull_request)"},
@@ -168,6 +168,42 @@ func TestForgeWriteToken(t *testing.T) {
 		_, err := Load(write(t, head+kind+at+"token = "+test.read+"\nwrite_token = "+test.write))
 		if got := fmt.Sprint(err); test.want == "" && err != nil || test.want != "" && got != test.want {
 			t.Errorf("%s: %v", test.write, err)
+		}
+	}
+}
+
+func TestForgeHoldLabel(t *testing.T) {
+	cfg, err := Load(write(t, head+kind+at+token+"hold_label = \"do not merge\""))
+	if err != nil || cfg.Forge.HoldLabel != "do not merge" {
+		t.Fatalf("%+v, %v", cfg, err)
+	}
+	for _, value := range []string{`""`, `" hold"`, `7`} {
+		_, err := Load(write(t, head+kind+at+token+"hold_label = "+value))
+		if err == nil || err.Error() != "key forge.hold_label must be a label name without space at the start or end" {
+			t.Errorf("%s: %v", value, err)
+		}
+	}
+	github := head + "kind = \"github\"\nurl = \"https://github.com\"\n" + token + "hold_label = \"hold\""
+	if _, err := Load(write(t, github)); err == nil || err.Error() != "key forge.hold_label needs a forge that pr-guard can write to" {
+		t.Errorf("github: %v", err)
+	}
+}
+
+func TestDeleteLandedBranch(t *testing.T) {
+	const key, writes = "delete_landed_branch = ", "write_token = { file = \"/synthetic/write\" }\n"
+	const github = "kind = \"github\"\nurl = \"https://github.com\"\n"
+	for _, test := range []struct{ file, want string }{
+		{head + kind + at + token + entry + repo + key + "false", ""},
+		{head + kind + at + token + writes + entry + repo + key + "true", ""},
+		{head + kind + at + token + writes + entry + repo + key + "1", "must be true or false"},
+		{head + kind + at + token + entry + repo + key + "true", "needs forge.write_token"},
+		{head + github + token + writes + entry + repo + key + "true", "needs a forge that pr-guard can write to"},
+		{"version = 1\n" + entry + key + "true", "needs a [forge] table"},
+	} {
+		cfg, err := Load(write(t, test.file))
+		if test.want == "" && (err != nil || cfg.Repositories[0].DeleteLandedBranch != strings.HasSuffix(test.file, "true")) ||
+			test.want != "" && (err == nil || err.Error() != "key delete_landed_branch in entry 1 of repositories "+test.want) {
+			t.Errorf("%s: %+v, %v", test.file, cfg, err)
 		}
 	}
 }

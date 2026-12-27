@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"errors"
 	"os"
 
 	"github.com/mikomiel/pr-guard/internal/store"
@@ -17,7 +16,17 @@ type Publication struct {
 
 // BeginPublication checks what every write checks, in the order of the contract.
 // An unfinished publication does not stop it, any other unfinished write does.
-func BeginPublication(stateDir, workspaceDir, principal, label, handle string) (_ *Publication, err error) {
+func BeginPublication(stateDir, workspaceDir, principal, label, handle string) (*Publication, error) {
+	return begun(stateDir, workspaceDir, principal, label, handle, false)
+}
+
+// BeginRefresh is BeginPublication for a refresh, which also finishes an
+// interrupted merge.
+func BeginRefresh(stateDir, workspaceDir, principal, label, handle string) (*Publication, error) {
+	return begun(stateDir, workspaceDir, principal, label, handle, true)
+}
+
+func begun(stateDir, workspaceDir, principal, label, handle string, refresh bool) (_ *Publication, err error) {
 	restrictUmask()
 	records, err := store.Open(stateDir, recordKind)
 	if err != nil {
@@ -29,23 +38,28 @@ func BeginPublication(stateDir, workspaceDir, principal, label, handle string) (
 			p.Close()
 		}
 	}()
-	if p.turn, err = begin(records, principal, label, handle); err != nil {
-		if errors.Is(err, ErrHeld) {
-			err = ErrNotHolder
-		}
+	if p.turn, err = beginWrite(records, principal, label, handle); err != nil {
 		return nil, err
 	}
-	entry := p.turn.entry
-	switch {
-	case entry.Holder != label:
-		return nil, ErrNotHolder
-	case entry.Inode == 0 || entry.Unresolved && entry.Publication == nil:
-		return nil, ErrPending
+	if entry := p.turn.entry; entry.Inode == 0 || entry.Unresolved && entry.Publication == nil || entry.Merge != nil && !refresh {
+		return nil, entry.pending()
 	}
 	if p.View, err = Look(stateDir, workspaceDir, principal, handle); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// BeginForgeWrite is BeginPublication for one write to the forge that has no
+// record, such as a hold. Every unfinished write stops it, also a publication.
+// The caller uses View, Accept, Lock and Close.
+func BeginForgeWrite(stateDir, workspaceDir, principal, label, handle string) (*Publication, error) {
+	p, err := BeginPublication(stateDir, workspaceDir, principal, label, handle)
+	if err == nil && p.turn.entry.unresolved() {
+		p.Close()
+		return nil, p.turn.entry.pending()
+	}
+	return p, err
 }
 
 // Record returns the record of the last publication, or nil, and whether its end
@@ -64,11 +78,18 @@ func (p *Publication) Store(record *Pending, unresolved bool) error {
 	return nil
 }
 
+// PullRequest is the number of the pull request that Pull kept, or 0.
+func (p *Publication) PullRequest() int64 { return p.turn.entry.PullRequest }
+
 // Pull keeps the pull request of a publication and its head, which lanes then
 // reports. The next Store or Accept writes them.
 func (p *Publication) Pull(number int64, head string) {
 	p.turn.entry.PullRequest, p.turn.entry.Head = number, head
 }
+
+// BranchCreated keeps that a push of this publication created the remote branch.
+// The next Store or Accept writes it.
+func (p *Publication) BranchCreated() { p.turn.entry.BranchCreated = true }
 
 // Accept renews the lease, after a request that passed all checks.
 func (p *Publication) Accept() error { return p.turn.accept() }

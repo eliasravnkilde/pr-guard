@@ -104,6 +104,8 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && path == "pulls":
 		key = "POST pull"
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/comments"):
+		key, reply = "POST comment", `{"id":9}`
 	case r.Method == http.MethodPost:
 		key, code, reply = "POST label", http.StatusOK, "[]"
 	case r.Method == http.MethodDelete:
@@ -111,9 +113,10 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	// Also with a bad status: only the status may decide.
 	if !f.ignore {
-		if strings.HasSuffix(key, "label") || key == "DELETE" {
+		switch {
+		case strings.HasSuffix(key, "label") || key == "DELETE":
 			f.set = f.after[key]
-		} else {
+		case key != "POST comment":
 			f.pull = f.after[key]
 		}
 		if f.change != nil {
@@ -167,6 +170,8 @@ var operations = []struct {
 	{`PATCH pulls/7 {"title":"T","body":"B"}`, func(ctx context.Context, w *Writer) error { return w.EditPull(ctx, "o/r", 7, "T", "B") }},
 	{`POST issues/7/labels {"labels":[5]}`, func(ctx context.Context, w *Writer) error { return w.AddLabel(ctx, "o/r", 7, "hold") }},
 	{`DELETE issues/7/labels/hold`, func(ctx context.Context, w *Writer) error { return w.RemoveLabel(ctx, "o/r", 7, "hold") }},
+	// An empty title is not sent, so the forge keeps the title.
+	{`PATCH pulls/7 {"body":"B"}`, func(ctx context.Context, w *Writer) error { return w.EditPull(ctx, "o/r", 7, "", "B") }},
 }
 
 // each runs every write once against its own fake server.
@@ -303,8 +308,8 @@ func TestWriteRefused(t *testing.T) {
 			t.Errorf("%+v: %v", pull, err)
 		}
 	}
-	if err := w.EditPull(ctx, "o/r", 7, "", "B"); err == nil {
-		t.Error("empty title accepted")
+	if err := w.EditPull(ctx, "o/r", 7, strings.Repeat("x", 256), "B"); err == nil {
+		t.Error("long title accepted")
 	}
 	if got := f.requests(); len(got) != 0 {
 		t.Errorf("requests %q", got)

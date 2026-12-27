@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.10.0](https://github.com/mikomiel/pr-guard/compare/v0.9.0...v0.10.0) (2026-12-27)
+
+
+### Features
+
+* carry a finished resolution when its inputs have not changed ([#276](https://github.com/mikomiel/pr-guard/issues/276)) ([558b9d2](https://github.com/mikomiel/pr-guard/commit/558b9d2672bee6e7721ce1ec4490d3b86eb152a8))
+* complete a held merge with resolve ([#265](https://github.com/mikomiel/pr-guard/issues/265)) ([ed89134](https://github.com/mikomiel/pr-guard/commit/ed89134d87a704f7e37a15f411353b172204d339))
+* hold a conflict of refresh and abort it with resolve ([#260](https://github.com/mikomiel/pr-guard/issues/260)) ([807fc9d](https://github.com/mikomiel/pr-guard/commit/807fc9de714473f0053293b72ff8b71f91796796))
+* let a command write the commit message and the description ([#254](https://github.com/mikomiel/pr-guard/issues/254)) ([5d3c4f7](https://github.com/mikomiel/pr-guard/commit/5d3c4f77ea42b1e93b3ba36b2a3d9253cbd81f87))
+* let retire delete ignored files that can be created again ([#247](https://github.com/mikomiel/pr-guard/issues/247)) ([a7b6bfe](https://github.com/mikomiel/pr-guard/commit/a7b6bfe4d95206c1c7889946579ca6658a019f13))
+* let retire delete the remote branch of landed work ([#270](https://github.com/mikomiel/pr-guard/issues/270)) ([44ac122](https://github.com/mikomiel/pr-guard/commit/44ac1223721a80d89591e2ae6eb929729b761112)), refs [#144](https://github.com/mikomiel/pr-guard/issues/144)
+* move a held merge without edits to a new target tip ([#271](https://github.com/mikomiel/pr-guard/issues/271)) ([86e0bba](https://github.com/mikomiel/pr-guard/commit/86e0bbac0c3e236457c579612900e5cb53d8c36a))
+* offer publish and refresh only with a secret scan choice ([#258](https://github.com/mikomiel/pr-guard/issues/258)) ([87849e3](https://github.com/mikomiel/pr-guard/commit/87849e3f59b36d53142c166cffda0d9b991428cf))
+* read a text command from the configuration and run it ([#253](https://github.com/mikomiel/pr-guard/issues/253)) ([469433d](https://github.com/mikomiel/pr-guard/commit/469433d702153c83d7c57575383a9f42add5166b))
+* refresh a workspace without a conflict with the built-in backend ([#249](https://github.com/mikomiel/pr-guard/issues/249)) ([09f96ee](https://github.com/mikomiel/pr-guard/commit/09f96ee248548f2e4405fa22ba5d4856c5325b02))
+* say refresh for a conflict on Forgejo ([#268](https://github.com/mikomiel/pr-guard/issues/268)) ([3d8875f](https://github.com/mikomiel/pr-guard/commit/3d8875ff1929ec30211e6776155349f6941b3de3))
+
+
+### Bug Fixes
+
+* leave next_step out while the run of a required check is unread ([#273](https://github.com/mikomiel/pr-guard/issues/273)) ([60f0c4d](https://github.com/mikomiel/pr-guard/commit/60f0c4d483c8fa24e2479cd7fc053579ac107111)), refs [#117](https://github.com/mikomiel/pr-guard/issues/117)
+* name a branch at an earlier commit in kept of retire ([#255](https://github.com/mikomiel/pr-guard/issues/255)) ([795a22f](https://github.com/mikomiel/pr-guard/commit/795a22f1a9700f5b6b4be191021e6499c1e73831))
+* preview a workspace whose HEAD pr-guard did not make ([#259](https://github.com/mikomiel/pr-guard/issues/259)) ([f54b814](https://github.com/mikomiel/pr-guard/commit/f54b814581d4311cb37699385b7cf000c9ed4578))
+
+## [0.9.0](https://github.com/mikomiel/pr-guard/compare/v0.8.0...v0.9.0) (2026-12-27)
+
+
+### Features
+
+* ask the maintainer about a required check that never starts ([#241](https://github.com/mikomiel/pr-guard/issues/241)) ([d04e335](https://github.com/mikomiel/pr-guard/commit/d04e33588afec001c81875c8de1d48c53cb68baa))
+* give up the work of a workspace with an archive ([#243](https://github.com/mikomiel/pr-guard/issues/243)) ([63bd41a](https://github.com/mikomiel/pr-guard/commit/63bd41a8fd601c3bd6535896ac4340059a5c1b1a))
+* place and release a hold with the built-in backend on Forgejo ([#237](https://github.com/mikomiel/pr-guard/issues/237)) ([97f5346](https://github.com/mikomiel/pr-guard/commit/97f534650c69f6934fcaed48b660b17666ce4031))
+* report a nested repository in a preview ([#230](https://github.com/mikomiel/pr-guard/issues/230)) ([6263d33](https://github.com/mikomiel/pr-guard/commit/6263d33cb19360603bf8a180b364dc5c0efd1f67))
+* retire a workspace with the built-in backend ([#240](https://github.com/mikomiel/pr-guard/issues/240)) ([b7bc37d](https://github.com/mikomiel/pr-guard/commit/b7bc37d7fcaccfc4c46330c2b89904b30b5062aa))
+
+
+### Bug Fixes
+
+* ignore a run that only the closing of a pull request started ([#239](https://github.com/mikomiel/pr-guard/issues/239)) ([323d162](https://github.com/mikomiel/pr-guard/commit/323d162867c6eefc19c7b738db8edb4b4be78e30))
+* keep a write inside the time limit of the adapter ([#238](https://github.com/mikomiel/pr-guard/issues/238)) ([43133c6](https://github.com/mikomiel/pr-guard/commit/43133c61c8ce70e08e5f024174ed75f8fc0c5a09))
+* settle an unfinished publication before claim and preview ([#244](https://github.com/mikomiel/pr-guard/issues/244)) ([6ec5157](https://github.com/mikomiel/pr-guard/commit/6ec5157073d753cd2a6e49939333ef79562631dd))
+
 ## [0.8.0](https://github.com/mikomiel/pr-guard/compare/v0.7.0...v0.8.0) (2026-12-27)
 
 
