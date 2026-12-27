@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/mikomiel/pr-guard/internal/adapter"
 	"github.com/mikomiel/pr-guard/internal/contract"
@@ -50,6 +51,7 @@ func main() {
 }
 
 func runCLI(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer, backend contract.Backend) int {
+	originalArgs := args
 	args, program, badBackend := backendOption(ctx, args)
 	server := adapter.NewServer
 	if program != nil {
@@ -104,6 +106,9 @@ func runCLI(ctx context.Context, args []string, in io.Reader, out, stderr io.Wri
 		op := contract.Operation(args[len(args)-1])
 		if !knownRead(op) {
 			problem = "unknown operation" + helpHint
+			if message := optionProblem(originalArgs); message != "" {
+				problem = message + helpHint
+			}
 		}
 		res = readCLI(ctx, in, backend, version, op)
 		result = res
@@ -129,7 +134,7 @@ func runCLI(ctx context.Context, args []string, in io.Reader, out, stderr io.Wri
 		// A malformed command has no parsed request version to report.
 		result = map[string]contract.Outcome{"outcome": contract.Invalid}
 		if problem == "" {
-			problem = string(contract.Invalid) + helpHint
+			problem = commandProblem(originalArgs, args) + helpHint
 		}
 	}
 	if len(args) > 0 && args[0] == "mcp" {
@@ -156,6 +161,43 @@ func runCLI(ctx context.Context, args []string, in io.Reader, out, stderr io.Wri
 	default:
 		return 4
 	}
+}
+
+// Only fixed messages may be printed. Arguments can contain mistyped secrets.
+func optionProblem(args []string) string {
+	if len(args) == 0 || !slices.Contains([]string{"mcp", "read", "doctor", "tools"}, args[0]) {
+		return ""
+	}
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--backend", "--config":
+			i++ // The next argument is a path, even if it resembles an option.
+			continue
+		}
+		if strings.HasPrefix(args[i], "--backend=") {
+			return "write --backend and the path as two arguments"
+		}
+		if strings.HasPrefix(args[i], "--config=") {
+			return "write --config and the path as two arguments"
+		}
+	}
+	return ""
+}
+
+func commandProblem(original, args []string) string {
+	if message := optionProblem(original); message != "" {
+		return message
+	}
+	if len(args) == 1 && args[0] == "read" {
+		return "read needs an operation name"
+	}
+	if len(args) >= 2 && args[0] == "read" && args[1] == "--version" && len(args) < 4 {
+		return "read --version needs a version and an operation name"
+	}
+	if len(args) >= 2 {
+		return "unexpected argument"
+	}
+	return string(contract.Invalid)
 }
 
 func readCLI(ctx context.Context, in io.Reader, backend contract.Backend, version int, op contract.Operation) contract.Response {

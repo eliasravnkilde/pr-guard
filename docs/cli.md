@@ -1564,9 +1564,10 @@ printf '%s\n' '{"pull_request":2}' | ./pr-guard read status
 {"version":1,"outcome":"refused","reason":"not_found","field":"pull_request"}
 ```
 
-The diagnostic on stderr names the outcome. For an unknown command or operation
-and for missing or extra arguments, it points to `pr-guard help`. For a rejected
-version or JSON input, it does not.
+The diagnostic on stderr names the outcome or explains the command-line
+mistake. For an unknown command or operation and for missing or extra
+arguments, it points to `pr-guard help`. Argument values are never included in
+these messages. For a rejected version or JSON input, it does not point to help.
 
 ## Exit codes
 

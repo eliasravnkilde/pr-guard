@@ -63,7 +63,7 @@ func TestCLI(t *testing.T) {
 			case "read synthetic-marker":
 				wantDiag = "pr-guard: unknown operation. Run \"pr-guard help\" for usage.\n"
 			case "read status extra", "version extra":
-				wantDiag = "pr-guard: invalid_request. Run \"pr-guard help\" for usage.\n"
+				wantDiag = "pr-guard: unexpected argument. Run \"pr-guard help\" for usage.\n"
 			}
 		}
 		if code != tc.code || string(got.Version) != tc.version || got.Outcome != tc.want ||

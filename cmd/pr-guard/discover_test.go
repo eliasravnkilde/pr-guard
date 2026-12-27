@@ -55,7 +55,7 @@ func TestUnknownCommand(t *testing.T) {
 	}
 	diag.Reset()
 	// A known command with extra arguments is a different problem.
-	if code := runCLI(t.Context(), []string{"mcp", "extra"}, nil, io.Discard, &diag, nil); code != 2 || diag.String() != "pr-guard: invalid_request"+helpHint+"\n" {
+	if code := runCLI(t.Context(), []string{"mcp", "extra"}, nil, io.Discard, &diag, nil); code != 2 || diag.String() != "pr-guard: unexpected argument"+helpHint+"\n" {
 		t.Errorf("exit %d, stderr %q", code, diag.String())
 	}
 }
