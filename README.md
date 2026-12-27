@@ -11,10 +11,11 @@ you write, the backend, does the work and decides what is allowed.
 
 **Preview.** Two included backends read a real forge: an experimental
 [built-in one](https://github.com/mikomiel/pr-guard/blob/main/docs/cli.md#built-in-backend)
-for Forgejo and GitHub, and an
+for Forgejo (version 17 or later) and GitHub, and an
 [example for GitHub](https://github.com/mikomiel/pr-guard/blob/main/examples/gh-backend/README.md).
-Nothing that is included changes a pull request. Without a backend, every answer is
-example data.
+They only read, except that the built-in one can publish from its own workspaces to
+Forgejo. Nothing that is included merges a pull request. Without a backend, every answer
+is example data.
 
 ## Do you need it?
 
@@ -38,8 +39,8 @@ the client, or the agent can go around pr-guard.
   repeats a write. If a result is uncertain, the client decides what to do.
 - **Experimental:** a
   [built-in backend](https://github.com/mikomiel/pr-guard/blob/main/docs/cli.md#built-in-backend)
-  reads pull requests and checks from Forgejo or GitHub, and creates, lists, claims
-  and previews workspaces for Forgejo repositories. It cannot publish yet. The
+  reads pull requests and checks from Forgejo or GitHub. For Forgejo repositories it
+  also creates, lists, claims and previews workspaces, and publishes from them. The
   [rest of it](https://github.com/mikomiel/pr-guard/issues/106) is planned.
   Read [what it protects and what it does not](https://github.com/mikomiel/pr-guard/blob/main/docs/design/built-in-backend-trust.md)
   before you ever give it a token.

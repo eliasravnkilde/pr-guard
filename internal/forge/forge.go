@@ -20,6 +20,9 @@ var (
 	// ErrUnknown means that the change can be made or not. Look before you
 	// write again.
 	ErrUnknown = errors.New("the result of the write is not known")
+	// ErrRateLimited is an ErrUnavailable of a read. A forge can also answer a
+	// rate limit as ErrNotPermitted.
+	ErrRateLimited = fmt.Errorf("rate limit: %w", ErrUnavailable)
 )
 
 // MissingLabel is the error for a label that the repository does not have.
@@ -40,6 +43,9 @@ type Writer interface {
 	AddLabel(ctx context.Context, repo string, number int64, name string) error
 	RemoveLabel(ctx context.Context, repo string, number int64, name string) error
 }
+
+// MaxTitle is in bytes. Forgejo cuts a longer title.
+const MaxTitle = 255
 
 // NewPull is a pull request between two branches of one repository.
 type NewPull struct{ Head, Base, Title, Body string }
@@ -134,10 +140,11 @@ type Status struct {
 // GitHub has no JobReader yet.
 type JobReader interface {
 	Reader
-	// Jobs returns the jobs by the ID of their entry. An entry has one only with
-	// proof that the job ran for commit of pull request number. A read that
-	// fails leaves its entries out.
-	Jobs(ctx context.Context, repo string, number int64, commit string, entries []Status) map[int64]Job
+	// Jobs returns a lookup of the job that wrote an entry of commit of pull
+	// request number. proven is true only with proof that the job ran for them.
+	// An error says that the proof could not be read: such an entry can have a
+	// job. The lookup reads only what its entry needs, and each run once.
+	Jobs(ctx context.Context, repo string, number int64, commit string) func(Status) (job Job, proven bool, err error)
 	// Log returns the whole log of that attempt of job. A log of more than
 	// limit bytes is an error.
 	Log(ctx context.Context, repo string, job Job, limit int) (string, error)

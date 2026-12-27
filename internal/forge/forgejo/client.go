@@ -393,8 +393,17 @@ next:
 	return nil, fmt.Errorf("read %s: the list kept changing: %w", what, forge.ErrUnavailable)
 }
 
+// CheckRepository returns nil if name has the form owner/name. Its error
+// completes a sentence, and does not repeat name.
+func CheckRepository(name string) error {
+	if owner, repo, _ := strings.Cut(name, "/"); !forge.IsNamePart(owner) || !forge.IsNamePart(repo) {
+		return errors.New("not owner/name")
+	}
+	return nil
+}
+
 func split(repo string) ([]string, error) {
-	if err := forge.CheckRepository(forge.Forgejo, repo); err != nil {
+	if err := CheckRepository(repo); err != nil {
 		return nil, err
 	}
 	return strings.Split(repo, "/"), nil
@@ -441,7 +450,9 @@ func (c *Client) read(ctx context.Context, what string, target *url.URL, limit i
 			class = forge.ErrNotFound
 		case code == http.StatusUnauthorized || code == http.StatusForbidden:
 			class = forge.ErrNotPermitted
-		case code == http.StatusTooManyRequests || code >= 500 || code >= 300 && code < 400:
+		case code == http.StatusTooManyRequests:
+			class = forge.ErrRateLimited
+		case code >= 500 || code >= 300 && code < 400:
 			class = forge.ErrUnavailable
 		}
 		return nil, nil, fmt.Errorf("read %s: HTTP %d: %w", what, code, class)

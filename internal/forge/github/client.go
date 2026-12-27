@@ -64,6 +64,18 @@ func New(address, secret string) (*Client, error) {
 	}}, nil
 }
 
+var ownerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// CheckRepository returns nil if name has the form owner/name of GitHub. Its
+// error completes a sentence, and does not repeat name.
+func CheckRepository(name string) error {
+	owner, repo, _ := strings.Cut(name, "/")
+	if !ownerName.MatchString(owner) || !forge.IsNamePart(repo) {
+		return errors.New("not owner/name")
+	}
+	return nil
+}
+
 // Pulls is not implemented for GitHub.
 func (c *Client) Pulls(context.Context, string, string, string) ([]forge.Pull, error) {
 	return nil, fmt.Errorf("read pull requests: not implemented for GitHub: %w", forge.ErrUnavailable)
@@ -73,7 +85,7 @@ func (c *Client) Pulls(context.Context, string, string, string) ([]forge.Pull, e
 // another one for a fork and null after its deletion.
 func (c *Client) Pull(ctx context.Context, repo string, number int64) (forge.Pull, error) {
 	const what = "pull request"
-	if forge.CheckRepository(forge.GitHub, repo) != nil || number <= 0 {
+	if CheckRepository(repo) != nil || number <= 0 {
 		return forge.Pull{}, errors.New("read pull request: bad repository name or number")
 	}
 	var reply struct {
@@ -157,8 +169,10 @@ func (c *Client) get(ctx context.Context, what string, target *url.URL, query st
 			class = forge.ErrNotFound
 		case code == http.StatusUnauthorized || code == http.StatusForbidden:
 			class = forge.ErrNotPermitted
+		case code == http.StatusTooManyRequests:
+			class = forge.ErrRateLimited
 		// A redirect, for example of a renamed repository, is not followed.
-		case code == http.StatusTooManyRequests || code >= 500 || code >= 300 && code < 400:
+		case code >= 500 || code >= 300 && code < 400:
 			class = forge.ErrUnavailable
 		}
 		return nil, fmt.Errorf("read %s: HTTP %d: %w", what, code, class)

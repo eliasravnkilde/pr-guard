@@ -1,6 +1,6 @@
 // Package backend is the built-in backend that --config selects. The adapter
 // starts it as a backend program, once for each request. It answers reads from a
-// forge, and it creates, lists, claims and previews workspaces.
+// forge, and it creates, lists, claims, previews and publishes workspaces.
 package backend
 
 import (
@@ -41,6 +41,7 @@ var (
 		contract.PublishRequirements: pullRead(requirements),
 		contract.WorkflowStatus:      pullRead(workflowStatus),
 		contract.CIStatus:            pullRead(ciStatus),
+		contract.WaitEvent:           waitEvent,
 	}
 	// The MCP server offers a workspace tool only for an operation in this map.
 	workspaces = map[contract.Operation]handler{
@@ -48,6 +49,7 @@ var (
 		contract.OpClaim:   claim,
 		contract.OpRelease: release,
 		contract.OpPreview: preview,
+		contract.OpPublish: publication,
 	}
 )
 

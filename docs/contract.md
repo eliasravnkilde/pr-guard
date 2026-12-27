@@ -180,7 +180,9 @@ then pass the `cursor` of the last result. Reads do not consume events.
   example with `status`, and start again with `after: 0`, which fits every head.
 - Cursors are ordered, but can have gaps. Do not calculate the next one.
 - `ci_completed` has a higher cursor than `after`, and the `run` and `attempt` that
-  it is about. Its `head` is the commit of that run.
+  it is about. Its `head` is the commit of that run. A forge can count attempts for
+  each job. Then there is one event for each job that ends, and several events can have
+  the same `run` and `attempt`.
 - `timeout` and [`settled`](#waiting-until-settled) have the cursor from `after`, no
   `run` or `attempt`, and the `head` at the end of the wait. A timeout is not a
   failed check.
@@ -270,7 +272,7 @@ For `refused`:
 | `unknown_cursor` | The wait cannot start from this cursor. It can belong to another commit. | yes | Read the current state and start again with `after: 0`. |
 | `requirements_not_met` | A rule of the backend is not met, for example by the content or the state of a workspace. | | Correct what [`problems`](#problems) says, then look at the current state. |
 | `ambiguous_match` | More than one open pull request matches the workspace. | yes | Ask a maintainer. Do not repeat the request. |
-| `pull_request_closed` | The pull request for this commit is closed or merged. | yes | Do not repeat the request. Read `lanes` and `workflow_status` to see which. |
+| `pull_request_closed` | The pull request for this commit, or of the workspace, is closed or merged. | yes | Do not repeat the request. Read `lanes` and `workflow_status` to see which. |
 | `pull_request_open` | The workspace has an open pull request. | | Wait until the pull request is merged or closed. If nobody needs it, ask a maintainer to close it. |
 | `local_changes` | The workspace has work that exists nowhere else. | | Look at it with `preview`. Publish it, or give it up with [`retire`](#retire). For `refresh` and `resolve`, see [their conditions](#refresh-and-resolve). |
 | `unknown_workspace` | No workspace has this handle, or the caller may not know that one does. | | Look for the workspace with `lanes`. Do not conclude that it does not exist. |
@@ -541,7 +543,7 @@ exit status. Both can contain private data.
 With a [backend program](#backend-programs), the MCP server also offers the tools
 `prepare`, `claim`, `preview`, `publish`, `hold`, `release_hold`, `refresh`, `resolve`
 and `retire`. With [`--config`](cli.md#built-in-backend), it offers only those that
-the built-in backend implements, so far `prepare`, `claim` and `preview`. They have no command line form. The
+the built-in backend implements, so far `prepare`, `claim`, `preview` and `publish`. They have no command line form. The
 [ownership design](design/ownership-recovery.md) explains why the rules below
 exist. A backend must check these conditions in this order, before those of the
 operation itself:
@@ -824,6 +826,16 @@ write:
 Before `publish` pushes or opens a pull request, the backend reads the matching ones,
 closed ones too. If one with the recorded commit as its head is closed or merged, it
 closes the record, writes nothing and refuses with `pull_request_closed` for `handle`.
+
+A backend can refuse a new change with `pull_request_closed` for `handle`, before it
+writes anything, if no matching pull request is open but one is closed or merged. A new
+pull request would have the old commits again.
+
+A backend can answer `refused` with `requirements_not_met` for a push that the forge
+refused, also after it has made the commit. It does this only with proof that this push
+changed nothing: the forge refused before anything was sent, or it refused the branch and
+the branch has not changed. The publication is then unfinished, and `problems` says what
+to check. A push without a confirmed end and without this proof stays `uncertain`.
 
 Without a record, empty `paths` can only confirm a pull request that already exists.
 Otherwise the answer is `requirements_not_met`.
