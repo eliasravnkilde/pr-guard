@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -24,6 +25,8 @@ var (
 	ErrNotConfirmed = errors.New("the workspace is not in the confirmed state")
 	// ErrInUse also stands for a check that could not tell.
 	ErrInUse = errors.New("a program uses the files of the workspace")
+	// ErrUseUnknown says that the check could not tell whether a program uses the files of the workspace.
+	ErrUseUnknown = errors.New("cannot see whether a program uses the files of the workspace")
 	// ErrNoOwnCommits says that the workspace made no commit of its own.
 	ErrNoOwnCommits = errors.New("the workspace has no commit of its own")
 	// ErrNotLanded says that the target branch does not have the work yet.
@@ -66,6 +69,11 @@ type removal struct {
 // Guard is what only the caller of Retire can do before the removal, under the
 // lock of the record.
 type Guard struct {
+	// Prepare resolves repository setup and remaining guard callbacks after
+	// Retire holds the workspace lock and rejects busy, non-holder, and
+	// unresolved-state requests. When non-nil, its returned Setup replaces the
+	// caller's Setup before repository matching and removal.
+	Prepare func(ctx context.Context, repository string, guard *Guard) (Setup, error)
 	// Settle settles the unfinished publication of p and stores a closed record.
 	// tip is the tip of its remote branch, or contract.TipAbsent. It returns an
 	// error only to end the request.
@@ -123,7 +131,15 @@ func Retire(ctx context.Context, git *gitcmd.Runner, setup Setup, label, handle,
 	// No request ends an unfinished preparation.
 	case t.entry.Unresolved && t.entry.Publication == nil && removing == nil:
 		return none, ErrPending
-	case t.entry.Repository != setup.Remote.Alias:
+	}
+	if guard.Prepare != nil {
+		prepared, err := guard.Prepare(ctx, t.entry.Repository, &guard)
+		if err != nil {
+			return none, err
+		}
+		setup = prepared
+	}
+	if t.entry.Repository != setup.Remote.Alias {
 		return none, ErrUnavailable
 	}
 	work, err := store.OpenRoot(setup.WorkspaceDir)
@@ -221,15 +237,17 @@ func (j *retiring) remove(ctx context.Context, records *store.Dir, dir fs.FileIn
 		}
 		err = j.save(ctx, &last, scan)
 	}
-	if err == nil {
-		err = j.note(last.kept)
-	}
-	// The record of what is kept is written, and nothing has changed since.
+	// Nothing has changed while the archive was written.
 	if err == nil && j.discard != "" {
-		step("noted")
+		step("saved")
 		var again found
 		if again, err = j.look(ctx, tip, j.away(), j.adminAway()); err == nil && !slices.Equal(again.commits, last.commits) {
 			err = errChanged
+		}
+	}
+	if err == nil {
+		if err = j.note(last.kept); err == nil {
+			step("noted")
 		}
 	}
 	if err != nil {
@@ -326,10 +344,7 @@ func (j *retiring) unfinished(ctx context.Context, records *store.Dir, tip strin
 		return remote != contract.TipAbsent && err == nil && on || j.landed(ctx, commit, tip)
 	}
 	if j.entry.Unresolved {
-		view, err := Look(j.setup.StateDir, j.setup.WorkspaceDir, j.setup.Principal, j.handle)
-		if err != nil {
-			return err
-		}
+		view := newView(j.setup.StateDir, j.setup.WorkspaceDir, j.setup.Principal, j.handle, j.entry)
 		if err := guard.Settle(ctx, &Publication{View: view, records: records, turn: j.turn}, remote); err != nil {
 			return err
 		}
@@ -842,6 +857,15 @@ func (j *retiring) delete(ctx context.Context, guard Guard) (contract.Retired, e
 // crash that the directory is still the one of the workspace, also if a new
 // directory got its inode.
 func (j *retiring) empty() bool {
+	info, err := j.work.Lstat(j.away())
+	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsDir() || inode(info) != j.entry.Inode {
+		return false
+	}
+	if perm := info.Mode().Perm(); perm&0o700 != 0o700 {
+		if j.work.Chmod(j.away(), perm|0o700) != nil {
+			return false
+		}
+	}
 	dir, err := j.work.OpenRoot(j.away())
 	if err != nil {
 		return false
@@ -858,7 +882,7 @@ func (j *retiring) empty() bool {
 		if entry.Name() == ".git" {
 			continue
 		}
-		if dir.RemoveAll(entry.Name()) != nil {
+		if makeDirsWritable(dir, entry.Name()) != nil || dir.RemoveAll(entry.Name()) != nil {
 			return false
 		}
 		step("emptying")
@@ -869,4 +893,43 @@ func (j *retiring) empty() bool {
 	step("emptied")
 	// Remove takes only an empty directory.
 	return j.work.Remove(j.away()) == nil
+}
+
+// makeDirsWritable grants owner rwx on name (when it is a non-symlink
+// directory) and on every non-symlink directory beneath it, without following
+// symlinks or calling Chmod on them.
+func makeDirsWritable(root *os.Root, name string) error {
+	stack := []string{name}
+	for len(stack) > 0 {
+		rel := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		info, err := root.Lstat(rel)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsDir() {
+			continue
+		}
+		if perm := info.Mode().Perm(); perm&0o700 != 0o700 {
+			if err := root.Chmod(rel, perm|0o700); err != nil {
+				return err
+			}
+		}
+		sub, err := root.OpenRoot(rel)
+		if err != nil {
+			return err
+		}
+		entries, err := fs.ReadDir(sub.FS(), ".")
+		sub.Close()
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if t := entry.Type(); !t.IsDir() && t != 0 {
+				continue
+			}
+			stack = append(stack, path.Join(rel, entry.Name()))
+		}
+	}
+	return nil
 }

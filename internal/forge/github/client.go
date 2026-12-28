@@ -167,8 +167,14 @@ func (c *Client) get(ctx context.Context, what string, target *url.URL, query st
 		switch {
 		case code == http.StatusNotFound:
 			class = forge.ErrNotFound
-		case code == http.StatusUnauthorized || code == http.StatusForbidden:
-			class = forge.ErrNotPermitted
+		case code == http.StatusUnauthorized:
+			class = forge.ErrUnauthorized
+		case code == http.StatusForbidden:
+			if resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "" {
+				class = forge.ErrRateLimited
+			} else {
+				class = forge.ErrNotPermitted
+			}
 		case code == http.StatusTooManyRequests:
 			class = forge.ErrRateLimited
 		// A redirect, for example of a renamed repository, is not followed.
@@ -182,7 +188,7 @@ func (c *Client) get(ctx context.Context, what string, target *url.URL, query st
 		return fail(forge.ErrUnavailable)
 	}
 	if len(body) > maxBody {
-		return nil, fmt.Errorf("read %s: reply too large: %w", what, forge.ErrInvalid)
+		return nil, fmt.Errorf("read %s: %w", what, forge.ErrTooLarge)
 	}
 	// The text of a decode error can quote the body.
 	if json.Unmarshal(body, out) != nil {

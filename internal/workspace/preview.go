@@ -78,14 +78,33 @@ type View struct {
 // Look finds the workspace of a handle. It waits for no write: a preview is a
 // read. Only Report proves and reads its directory.
 func Look(stateDir, workspaceDir, principal, handle string) (*View, error) {
-	records, err := store.Open(stateDir, recordKind)
+	return LookIn(stateDir, Roots{Default: workspaceDir}, principal, handle)
+}
+
+// LookIn is like Look using per-repository workspace roots.
+func LookIn(stateDir string, roots Roots, principal, handle string) (*View, error) {
+	records, empty, err := openExistingRecords(stateDir)
 	if err != nil {
 		return nil, unavailable(err)
+	}
+	if empty {
+		return nil, ErrUnknown
 	}
 	defer records.Close()
 	entry, err := owned(records, principal, handle)
 	if err != nil {
 		return nil, err
+	}
+	dir := roots.Dir(entry.Repository)
+	if dir == "" && roots.Any() {
+		return nil, unavailable(errWorkspaceDir)
+	}
+	work, err := openWorkspaceRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if work != nil {
+		work.Close()
 	}
 	entry, err = current(records, handle, entry)
 	switch {
@@ -101,10 +120,15 @@ func Look(stateDir, workspaceDir, principal, handle string) (*View, error) {
 		}
 		return nil, store.ErrBusy // current saw that it still runs.
 	}
+	return newView(stateDir, dir, principal, handle, entry), nil
+}
+
+// newView builds a View from a record already read and checked by the caller.
+func newView(stateDir, workspaceDir, principal, handle string, entry record) *View {
 	clone := Clone(stateDir, entry.Repository).Dir
 	return &View{Handle: handle, Repository: entry.Repository, Base: entry.Base,
 		Clone: gitcmd.Repo{Dir: clone}, stateDir: stateDir, principal: principal, workspaceDir: workspaceDir, entry: entry,
-		worktree: gitcmd.Repo{Dir: clone, GitDir: filepath.Join(clone, "worktrees", handle), WorkTree: filepath.Join(workspaceDir, handle)}}, nil
+		worktree: gitcmd.Repo{Dir: clone, GitDir: filepath.Join(clone, "worktrees", handle), WorkTree: filepath.Join(workspaceDir, handle)}}
 }
 
 // Report reads the workspace and writes nothing. tip is empty if it is not known.

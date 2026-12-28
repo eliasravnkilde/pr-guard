@@ -22,7 +22,7 @@ const (
 func TestForge(t *testing.T) {
 	cfg, err := Load(write(t, head+kind+at+token+entry+repo+"required_checks = [\"CI / test (pull_request)\"]\n"+
 		"[[repositories]]\nalias = \"other\"\nrepository = \"Owner_1/.name-2\"\n"))
-	want := &Config{ArchiveLimit: 64 << 20, ArchiveAge: 30 * 24 * time.Hour,
+	want := &Config{ArchiveLimit: 64 << 20, ArchiveAge: 30 * 24 * time.Hour, MaxPrograms: 16, MaxWaits: 8,
 		Forge: &Forge{Kind: "forgejo", URL: "https://forge.example", Token: secret.Source{File: "/synthetic/token"}},
 		Repositories: []Repository{
 			{Alias: "sample", Repository: "owner/name", RequiredChecks: []string{"CI / test (pull_request)"},
@@ -145,6 +145,7 @@ func TestForgeErrors(t *testing.T) {
 		refused(head+kind+at+token+entry+"repository="+value, "key repository in entry 1 of repositories is not owner/name")
 	}
 	for _, value := range []string{`"marker"`, `[]`, `[7]`, `[""]`, `[" marker"]`, `["marker "]`, `["marker\t"]`, `["\uFFFD"]`,
+		`["a\u200B"]`, `["a\u001bb"]`, `["a\u202Eb"]`, `["` + strings.Repeat("a", 501) + `"]`,
 		`["marker", "marker"]`, checks(51)} {
 		refused(head+kind+at+token+entry+repo+"required_checks="+value,
 			"key required_checks in entry 1 of repositories must be a list of 1 to 50 different check names without space at the start or end")

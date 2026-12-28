@@ -38,7 +38,7 @@ func publishRequest(ctx context.Context, cfg *config.Config, session string, r c
 	if cfg.Forge != nil && cfg.Forge.WriteToken == nil {
 		return refuse("publish needs forge.write_token")
 	}
-	return underLock(cfg, session, contract.OpPublish, r.Handle, workspace.BeginPublication,
+	return underLock(cfg, session, contract.OpPublish, r.Handle, workspace.BeginPublicationIn,
 		func(p *publisher) contract.Response {
 			p.req = r
 			return p.run(ctx)
@@ -47,12 +47,12 @@ func publishRequest(ctx context.Context, cfg *config.Config, session string, r c
 
 // underLock runs a write on the workspace of handle under the lock of its record.
 func underLock(cfg *config.Config, session string, op contract.Operation, handle string,
-	begin func(string, string, string, string, string) (*workspace.Publication, error),
+	begin func(string, workspace.Roots, string, string, string) (*workspace.Publication, error),
 	run func(*publisher) contract.Response) contract.Response {
-	if cfg.Forge == nil || cfg.StateDir == "" || cfg.WorkspaceDir == "" || cfg.Principal == "" {
+	if cfg.Forge == nil || cfg.StateDir == "" || !cfg.HasWorkspaceDir() || cfg.Principal == "" {
 		return refuse(string(op) + " needs [forge], state_dir, workspace_dir and principal")
 	}
-	turn, err := begin(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, session, handle)
+	turn, err := begin(cfg.StateDir, workspaceRoots(cfg), cfg.Principal, session, handle)
 	if err != nil {
 		return refusedWrite(err)
 	}
@@ -525,6 +525,16 @@ func (p *publisher) finish(ctx context.Context, record *workspace.Pending, tip s
 			return refuse("cannot store the record of the publication")
 		}
 		return closedPull()
+	// A new pull request of this branch would have the old commits again.
+	// Leave the record open when unpushed so an abandoned commit still settles
+	// back to its parent and a manually reopened pull request can receive it.
+	case len(found) == 0 && len(pulls) > 0:
+		if pushed {
+			return refusal(contract.PullRequestClosed, "handle", "The pull request of this workspace is closed or merged, "+
+				"and none is open. No pull request was opened. Prepare a new workspace and copy the changes into it.")
+		}
+		return refusal(contract.PullRequestClosed, "handle", "The pull request of this workspace is closed or merged, "+
+			"and none is open. Nothing was published. Prepare a new workspace and copy the changes into it.")
 	}
 	open := pushed && len(found) == 1 && found[0].Head == tip
 	switch {

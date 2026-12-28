@@ -710,20 +710,129 @@ func TestRetireUndeletable(t *testing.T) {
 	defer func() { step = func(string) {} }()
 	handle, _ := f.lane()
 	moved := filepath.Join(f.setup.WorkspaceDir, "."+handle+".removing")
-	t.Cleanup(func() { os.Chmod(moved, 0o700) })
+	t.Cleanup(func() { os.Chmod(f.setup.WorkspaceDir, 0o700) })
 	step = func(now string) {
 		if now == "proven" {
-			f.do(os.Chmod(moved, 0o500))
+			f.do(os.Chmod(f.setup.WorkspaceDir, 0o500))
 		}
 	}
 	_, err := f.retire(handle, nil)
 	step = func(string) {}
-	if _, left := os.Lstat(filepath.Join(moved, "note")); err != ErrUncertain || left != nil {
+	if _, left := os.Lstat(moved); err != ErrUncertain || left != nil {
 		t.Fatal(err, left)
 	}
-	f.do(os.Chmod(moved, 0o700))
+	f.do(os.Chmod(f.setup.WorkspaceDir, 0o700))
 	got, err := f.retire(handle, nil)
 	f.gone(handle, got, err)
+}
+
+func TestMakeDirsWritable(t *testing.T) {
+	base := t.TempDir()
+	ext := t.TempDir()
+	if err := os.Chmod(ext, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(ext, 0o700) })
+
+	ro := filepath.Join(base, "ro")
+	nested := filepath.Join(ro, "nested")
+	zero := filepath.Join(nested, "zero")
+	four := filepath.Join(nested, "four")
+	file := filepath.Join(nested, "file")
+	for _, d := range []string{ro, nested, zero, four} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(d, 0o700) })
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ext, filepath.Join(ro, "extlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ext, filepath.Join(base, "extlink")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		mode fs.FileMode
+	}{
+		{four, 0o400},
+		{zero, 0o000},
+		{nested, 0o555},
+		{ro, 0o500},
+	} {
+		if err := os.Chmod(tc.path, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := makeDirsWritable(root, "ro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeDirsWritable(root, "extlink"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		path string
+		want fs.FileMode
+	}{
+		{ro, 0o700},
+		{nested, 0o755},
+		{zero, 0o700},
+		{four, 0o700},
+		{file, 0o400},
+		{ext, 0o500},
+	} {
+		info, err := os.Lstat(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != tc.want {
+			t.Errorf("%s: mode %#o, want %#o", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestRetireAndCleanReadOnlyDir(t *testing.T) {
+	f := newRetire(t)
+	h1, d1 := f.lane()
+	ro1 := filepath.Join(d1, "ro")
+	f.do(os.Mkdir(ro1, 0o700))
+	t.Cleanup(func() { os.Chmod(ro1, 0o700) })
+	f.do(os.WriteFile(filepath.Join(ro1, "file"), []byte("data"), 0o600))
+	f.plain(d1, "add", "ro/file")
+	f.plain(d1, "commit", "--quiet", "-m", "ro")
+	remote := filepath.Join(filepath.Dir(f.state), "repo.git")
+	f.plain(d1, "push", "--quiet", remote, "HEAD:main")
+	f.do(os.Chmod(ro1, 0o500))
+	got, err := f.retire(h1, nil)
+	f.gone(h1, got, err)
+
+	h2, d2 := f.lane()
+	ro2 := filepath.Join(d2, "ro-clean")
+	f.do(os.Mkdir(ro2, 0o700))
+	t.Cleanup(func() { os.Chmod(ro2, 0o700) })
+	f.landMerge(d2, "ro-clean/file", "data")
+	f.do(os.Chmod(ro2, 0o500))
+	f.releaseLease(h2)
+	res, err := f.clean(f.cleanHooks(nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Removed) != 1 || res.Removed[0].Handle != h2 {
+		t.Fatalf("clean got removed=%+v kept=%+v", res.Removed, res.Kept)
+	}
+	if _, err := os.Lstat(d2); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("workspace still present: %v", err)
+	}
 }
 
 // A record of a removal that lacks a part of it is damaged.
@@ -1033,6 +1142,88 @@ func TestRetireNamed(t *testing.T) {
 	}
 }
 
+// An interrupted retire on a previously published workspace is unresolved for
+// every write and refuses Occupy, and holding the record lock does not wipe
+// unresolved state on the view passed to callers or Settle.
+func TestInterruptedRetirePublishedUnresolved(t *testing.T) {
+	f := newRetire(t)
+	handle, _ := f.lane()
+	f.edit(handle, func(r *record) {
+		r.Publication = &Pending{Request: contract.PublishRequest{Snapshot: "snap", ExpectedTip: contract.TipAbsent}}
+	})
+	f.kill("recorded", handle)
+	if got, err := Claim(f.state, "agent", testLabel, handle); err != nil || !got.Unresolved {
+		t.Fatalf("claim: %+v %v", got, err)
+	}
+	for name, begin := range map[string]func(string, string, string, string, string) (*Publication, error){
+		"publish": BeginPublication,
+		"refresh": BeginRefresh,
+		"forge":   BeginForgeWrite,
+	} {
+		if _, err := begin(f.state, f.setup.WorkspaceDir, f.setup.Principal, testLabel, handle); !errors.Is(err, ErrPending) {
+			t.Errorf("%s after interrupted retire: got %v, want ErrPending", name, err)
+		}
+	}
+	if lock, _, err := Occupy(f.state, f.setup.WorkspaceDir, f.setup.Principal, handle); !errors.Is(err, ErrUnprepared) {
+		if lock != nil {
+			lock.Close()
+		}
+		t.Errorf("occupy after interrupted retire: got %v, want ErrUnprepared", err)
+	}
+
+	// An interrupted non-conflict merge refuses Occupy with ErrMerging, while
+	// BeginRefresh receives a View that keeps Merge and Unpushed intact.
+	merging, mergingDir := f.lane()
+	commit := f.commit(mergingDir, "merged")
+	f.edit(merging, func(r *record) {
+		r.Merge = &Merging{Head: r.Base, Base: r.Base, Commit: commit}
+		r.Unpushed = commit
+	})
+	if lock, _, err := Occupy(f.state, f.setup.WorkspaceDir, f.setup.Principal, merging); !errors.Is(err, ErrMerging) {
+		if lock != nil {
+			lock.Close()
+		}
+		t.Errorf("occupy during interrupted merge: got %v, want ErrMerging", err)
+	}
+	p, err := BeginRefresh(f.state, f.setup.WorkspaceDir, f.setup.Principal, testLabel, merging)
+	f.do(err)
+	if p.View.entry.Merge == nil || p.View.entry.Unpushed != commit {
+		t.Errorf("BeginRefresh cleared view state: merge=%+v unpushed=%q", p.View.entry.Merge, p.View.entry.Unpushed)
+	}
+	p.Close()
+
+	// Unfinished publication: BeginPublication and Retire's Settle both receive
+	// a View with Unresolved and Unpushed intact instead of self-locking.
+	pub, pubDir := f.lane()
+	pubCommit := f.commit(pubDir, "pub")
+	f.edit(pub, func(r *record) {
+		r.Unresolved = true
+		r.Publication = &Pending{Commit: pubCommit, Parent: r.Base,
+			Request: contract.PublishRequest{Snapshot: "snap", ExpectedTip: contract.TipAbsent}}
+		r.Unpushed = pubCommit
+	})
+	p, err = BeginPublication(f.state, f.setup.WorkspaceDir, f.setup.Principal, testLabel, pub)
+	f.do(err)
+	if !p.View.entry.Unresolved || p.View.entry.Unpushed != pubCommit {
+		t.Errorf("BeginPublication cleared view state: unresolved=%v unpushed=%q", p.View.entry.Unresolved, p.View.entry.Unpushed)
+	}
+	p.Close()
+	called := false
+	_, err = Retire(t.Context(), f.git, f.setup, testLabel, pub, "", Guard{
+		Settle: func(_ context.Context, p *Publication, _ string) error {
+			called = true
+			if !p.View.entry.Unresolved || p.View.entry.Unpushed != pubCommit {
+				t.Errorf("Settle view state cleared: unresolved=%v unpushed=%q", p.View.entry.Unresolved, p.View.entry.Unpushed)
+			}
+			return nil
+		},
+		Pulls: func(context.Context) error { return nil },
+	})
+	if !called || !errors.Is(err, ErrPending) {
+		t.Errorf("retire unfinished: called=%v err=%v", called, err)
+	}
+}
+
 // What is kept stays written for the operator after the record is gone.
 func TestRetireNote(t *testing.T) {
 	f := newRetire(t)
@@ -1183,13 +1374,16 @@ func TestRetireDiscard(t *testing.T) {
 			want = errChanged.Error()
 		}
 		step = func(now string) {
-			if now == "noted" {
+			if now == "saved" {
 				act()
 			}
 		}
 		_, err = Retire(t.Context(), f.git, f.setup, testLabel, handle, f.snapshot(dir), pulls(nil))
 		step = func(string) {}
 		f.whole(handle, before, err, want)
+		if _, noteErr := os.Stat(filepath.Join(f.state, "retired", handle+".json")); !errors.Is(noteErr, fs.ErrNotExist) {
+			t.Errorf("%s: retired note written before re-check passed: %v", name, noteErr)
+		}
 	}
 }
 

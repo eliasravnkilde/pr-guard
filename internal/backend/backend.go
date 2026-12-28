@@ -115,6 +115,9 @@ func Serve(cfg *config.Config, in io.Reader, out io.Writer, watch func() (contex
 			return err
 		}
 	}
+	if reads[req.Operation] != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
 	res.Version = req.Version
 	if json.NewEncoder(out).Encode(res) != nil {
 		return errors.New("output failed")
@@ -139,7 +142,7 @@ func lanes(_ context.Context, cfg *config.Config, req request) (contract.Respons
 		if cfg.Principal == "" { // An empty list would hide its workspaces.
 			return refuse("lanes needs principal"), nil
 		}
-		all, err := workspace.Lanes(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, req.Session)
+		all, err := workspace.LanesIn(cfg.StateDir, workspaceRoots(cfg), cfg.Principal, req.Session)
 		if err != nil {
 			return refuse(err.Error()), nil
 		}

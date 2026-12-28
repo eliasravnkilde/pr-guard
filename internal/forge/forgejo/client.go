@@ -83,7 +83,10 @@ func (c *Client) Pull(ctx context.Context, repo string, number int64) (forge.Pul
 	// first, so the ref is read before the pull request. That makes the gap
 	// small and does not close it: a read can come between those two steps.
 	// Without the ref, only the next step is missing.
-	ref, _ := c.pullRef(ctx, parts, number)
+	ref, err := c.pullRef(ctx, parts, number)
+	if stopRead(err) {
+		return forge.Pull{}, err
+	}
 	var reply pullEntry
 	path := c.base.JoinPath("api/v1/repos", parts[0], parts[1], "pulls", strconv.FormatInt(number, 10))
 	if _, err := c.get(ctx, what, path, &reply); err != nil {
@@ -290,7 +293,7 @@ func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Sta
 		return nil, errors.New("read statuses: bad repository name or commit ID")
 	}
 	path := c.base.JoinPath("api/v1/repos", parts[0], parts[1], "statuses", commit)
-	entries, err := readAll(what, ascending, func(page int) ([]forge.Status, string, error) {
+	entries, err := readPages(what, true, ascending, func(page int) ([]forge.Status, string, error) {
 		// Without page, Forgejo ignores limit. highestindex is ascending id.
 		path.RawQuery = fmt.Sprintf("sort=highestindex&page=%d&limit=%d", page, pageSize)
 		var reply *[]struct {
@@ -328,22 +331,23 @@ func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Sta
 	if err != nil {
 		return nil, err
 	}
-	return c.dropClosing(ctx, parts, commit, entries), nil
+	return c.dropClosing(ctx, parts, commit, entries)
 }
 
-// Reviews reads the reviews of a pull request with one request. A read in pages
-// can lose a row without a change of the count: a review request goes away when
-// its user answers. Without page, Forgejo sends every row. It counts the drafts
-// of other users but does not send them, so such a draft makes this fail. The
-// draft of the token goes only after the list proved to be whole.
+// Reviews reads all pages of the reviews of a pull request and re-reads earlier
+// pages when there are multiple pages so same-count replacements (such as a
+// removed REQUEST_REVIEW followed by a new COMMENT) are detected and retried.
+// It fails closed if pages keep shifting across retries or if X-Total-Count
+// disagrees with the rows returned (for example because of another user's
+// unsubmitted draft). The draft of the token goes only after the list proved
+// to be whole.
 func (c *Client) Reviews(ctx context.Context, repo string, number int64) ([]forge.Review, error) {
 	const what = "reviews"
 	parts, err := split(repo)
 	if err != nil || number <= 0 {
 		return nil, errors.New("read reviews: bad repository name or number")
 	}
-	path := c.base.JoinPath("api/v1/repos", parts[0], parts[1], "pulls", strconv.FormatInt(number, 10), "reviews")
-	var reply *[]struct {
+	type rawReview struct {
 		ID        int64   `json:"id"`
 		State     string  `json:"state"`
 		Commit    *string `json:"commit_id"`
@@ -354,32 +358,106 @@ func (c *Client) Reviews(ctx context.Context, repo string, number int64) ([]forg
 			ID int64 `json:"id"`
 		} `json:"user"` // null for a team
 	}
-	header, err := c.get(ctx, what, path, &reply)
-	if err != nil {
-		return nil, err
+	type reviewSnap struct {
+		id           int64
+		state        string
+		commit       string
+		author       int64
+		dismissed    bool
+		body         string
+		lineComments int64
 	}
+	path := c.base.JoinPath("api/v1/repos", parts[0], parts[1], "pulls", strconv.FormatInt(number, 10), "reviews")
 	invalid := fmt.Errorf("read %s: %w", what, forge.ErrInvalid)
-	if reply == nil || header.Get("X-Total-Count") != strconv.Itoa(len(*reply)) {
-		return nil, invalid
+	readReviewPage := func(page int) ([]reviewSnap, int64, error) {
+		path.RawQuery = fmt.Sprintf("page=%d&limit=%d", page, pageSize)
+		var reply *[]rawReview
+		header, err := c.get(ctx, what, path, &reply)
+		if err != nil {
+			return nil, 0, err
+		}
+		count, err := strconv.ParseUint(header.Get("X-Total-Count"), 10, 63)
+		if err != nil {
+			return nil, 0, invalid
+		}
+		if count > maxRows {
+			return nil, 0, fmt.Errorf("read %s: %w", what, forge.ErrTooLarge)
+		}
+		if reply == nil {
+			return nil, 0, invalid
+		}
+		seen := map[int64]bool{}
+		snaps := make([]reviewSnap, len(*reply))
+		for i, row := range *reply {
+			state, known := reviewStates[row.State]
+			if row.ID <= 0 || seen[row.ID] || !known || row.Commit == nil || row.Dismissed == nil || row.Body == nil ||
+				row.Comments == nil || *row.Comments < 0 {
+				return nil, 0, invalid
+			}
+			seen[row.ID] = true
+			var author int64
+			if row.User != nil && row.User.ID > 0 { // A deleted user has -1.
+				author = row.User.ID
+			}
+			snaps[i] = reviewSnap{
+				id: row.ID, state: state, commit: *row.Commit, author: author,
+				dismissed: *row.Dismissed, body: *row.Body, lineComments: *row.Comments,
+			}
+		}
+		return snaps, int64(count), nil
 	}
-	var rows []forge.Review
-	for _, row := range *reply {
-		state, known := reviewStates[row.State]
-		if row.ID <= 0 || !known || row.Commit == nil || row.Dismissed == nil || row.Body == nil ||
-			row.Comments == nil || *row.Comments < 0 {
-			return nil, invalid
+next:
+	for range maxReads {
+		all := []reviewSnap{}
+		var pageSnaps [][]reviewSnap
+		seen := map[int64]bool{}
+		var total int64
+		for n := 1; ; n++ {
+			snaps, count, err := readReviewPage(n)
+			if err != nil {
+				return nil, err
+			}
+			if n > 1 && count != total {
+				continue next
+			}
+			total = count
+			for _, s := range snaps {
+				if seen[s.id] {
+					continue next
+				}
+				seen[s.id] = true
+			}
+			pageSnaps = append(pageSnaps, snaps)
+			all = append(all, snaps...)
+			if int64(len(all)) == total {
+				break
+			}
+			if len(snaps) == 0 || int64(len(all)) > total {
+				continue next
+			}
 		}
-		if state == "" {
-			continue
+		// Re-read earlier pages comparing full review snapshots so same-count
+		// replacements and in-place mutations (such as a dismissal) are retried.
+		for p := 1; p < len(pageSnaps); p++ {
+			snaps, count, err := readReviewPage(p)
+			if err != nil {
+				return nil, err
+			}
+			if count != total || !slices.Equal(snaps, pageSnaps[p-1]) {
+				continue next
+			}
 		}
-		var author int64
-		if row.User != nil && row.User.ID > 0 { // A deleted user has -1.
-			author = row.User.ID
+		var out []forge.Review
+		for _, s := range all {
+			if s.state == "" {
+				continue
+			}
+			out = append(out, forge.Review{ID: s.id, State: s.state, Commit: s.commit, Author: s.author,
+				Dismissed: s.dismissed, Body: s.body, LineComments: s.lineComments})
 		}
-		rows = append(rows, forge.Review{ID: row.ID, State: state, Commit: *row.Commit, Author: author,
-			Dismissed: *row.Dismissed, Body: *row.Body, LineComments: *row.Comments})
+		return out, nil
 	}
-	return rows, nil
+	return nil, fmt.Errorf("read %s: the list kept changing: %w", what, forge.ErrUnavailable)
 }
 
 func ascending() func(forge.Status) bool {
@@ -409,6 +487,12 @@ func unique[T any](id func(T) int64) func() func(T) bool {
 // read is read again from the start: order makes the check of one read, which
 // rejects a row that cannot come next.
 func readAll[T any](what string, order func() func(T) bool, page func(int) (rows []T, count string, err error)) ([]T, error) {
+	return readPages(what, false, order, page)
+}
+
+// readPages implements readAll. When appendOnly is true, a total count that
+// grows between pages continues the read instead of restarting.
+func readPages[T any](what string, appendOnly bool, order func() func(T) bool, page func(int) (rows []T, count string, err error)) ([]T, error) {
 next:
 	for range maxReads {
 		all := []T{} // Never nil without an error.
@@ -420,10 +504,13 @@ next:
 				return nil, err
 			}
 			count, err := strconv.ParseUint(header, 10, 63)
-			if err != nil || count > maxRows {
+			if err != nil {
 				return nil, fmt.Errorf("read %s: %w", what, forge.ErrInvalid)
 			}
-			if n > 1 && int64(count) != total {
+			if count > maxRows {
+				return nil, fmt.Errorf("read %s: %w", what, forge.ErrTooLarge)
+			}
+			if n > 1 && (int64(count) < total || !appendOnly && int64(count) != total) {
 				continue next
 			}
 			total = int64(count)
@@ -442,6 +529,10 @@ next:
 		}
 	}
 	return nil, fmt.Errorf("read %s: the list kept changing: %w", what, forge.ErrUnavailable)
+}
+
+func stopRead(err error) bool {
+	return errors.Is(err, forge.ErrRateLimited) || errors.Is(err, forge.ErrNotPermitted)
 }
 
 // CheckRepository returns nil if name has the form owner/name. Its error
@@ -499,8 +590,14 @@ func (c *Client) read(ctx context.Context, what string, target *url.URL, limit i
 		switch {
 		case code == http.StatusNotFound:
 			class = forge.ErrNotFound
-		case code == http.StatusUnauthorized || code == http.StatusForbidden:
-			class = forge.ErrNotPermitted
+		case code == http.StatusUnauthorized:
+			class = forge.ErrUnauthorized
+		case code == http.StatusForbidden:
+			if resp.Header.Get("Retry-After") != "" {
+				class = forge.ErrRateLimited
+			} else {
+				class = forge.ErrNotPermitted
+			}
 		case code == http.StatusTooManyRequests:
 			class = forge.ErrRateLimited
 		case code >= 500 || code >= 300 && code < 400:
@@ -513,7 +610,7 @@ func (c *Client) read(ctx context.Context, what string, target *url.URL, limit i
 		return fail(forge.ErrUnavailable)
 	}
 	if len(body) > limit {
-		return fail(forge.ErrInvalid)
+		return fail(forge.ErrTooLarge)
 	}
 	return resp.Header, body, nil
 }

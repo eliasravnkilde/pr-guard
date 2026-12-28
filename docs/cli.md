@@ -44,6 +44,11 @@ environment variable or request can set the path. Anyone who can edit the
 configuration of your MCP client can change it, so protect that file from the
 clients that use it.
 
+With `--backend` or `--config`, `mcp`, `read`, `doctor` and `tools` also accept
+`--max-programs N` (2 to 128, default 16) and `--max-waits N` (1 to 127, default 8,
+strictly less than `max_programs`) once each, as two arguments. With `--config`,
+these flags override `max_programs` and `max_waits` from the configuration file.
+
 If a request to the program fails, the adapter writes
 [one line with the cause](contract.md#backend-programs) to stderr. With `mcp`,
 look where your MCP client keeps the stderr of its servers.
@@ -142,7 +147,7 @@ that the built-in backend implements: `prepare`, `claim`, `preview`, `publish`, 
 `resolve`, `hold`, `release_hold` and `retire`. `publish`, `refresh` and `resolve` appear
 only if at least one repository has a [`secret_scan`](#checks), also `"off"`, because
 they can push. `mcp` reads the file for this once, when it starts, so restart it after
-your first `secret_scan`. The others appear also without [`forge.hold_label`](#forge), and
+your first `secret_scan` or after changing `max_programs` or `max_waits`. The others appear also without [`forge.hold_label`](#forge), and
 `hold` and `release_hold` are then refused. `doctor` reports `backend` as `program`. Its
 `ok` shows that the backend process answers, not that a forge works.
 
@@ -179,6 +184,9 @@ makes a connection the holder of one, `preview` [reports its changes](#preview-t
 - One record that cannot be read, such as a damaged one, makes `lanes` fail as a whole:
   it is refused and lists nothing, also no other workspace. The `pr-guard: backend:` line
   names the record.
+- Each workspace's `.git` file points to `state_dir/clones/<alias>.git/worktrees/<handle>`,
+  so a sandboxed agent needs its repository's `workspace_dir` and the corresponding
+  clone/worktree Git metadata reachable, without exposing other repositories' workspace roots.
 
 After a `prepare` with an uncertain result, look at `lanes`. An unfinished preparation
 is listed with `unresolved` `true` and no `path`. No request continues it, and
@@ -293,7 +301,8 @@ secret_scan = "secrets"
   server refuses the branch and the branch has not changed. A push without a confirmed
   end is `uncertain`. The reply never has the words of the server.
 - If no pull request from the branch of the workspace is open, but one is closed or
-  merged, a new change is refused with `pull_request_closed` and nothing is written.
+  merged, a new change or finishing a recorded commit is refused with
+  `pull_request_closed`, without pushing or opening another pull request.
   Prepare a new workspace and copy the changes into it. If a person has opened another
   pull request from the same branch, publishing goes on.
 - A check can refuse the recorded commit when it runs again before the push. Then empty
@@ -500,7 +509,10 @@ end it either. End it with [`resolve`](#resolve): `complete`, or `abort` to give
 the pull request has closed, only `abort` works. Then call `retire` again.
 
 Without `discard`, an unfinished publication gives `unresolved`, unless its commit is on
-the remote branch or has landed in the target branch. Finish it with `publish` first. That
+the remote branch or has landed in the target branch. Finish it with `publish` first. If
+the pull request of the workspace has already closed and none is open, `publish` refuses to
+push or open a new pull request, so give the unpushed commit up with `discard` (or reset
+`HEAD` to its parent and call `publish` with empty `paths`). That
 holds also if you have moved `HEAD` away from the commit: `publish` with empty `paths` then
 closes the publication without it. If Git no longer has the recorded commit, and neither
 branch brings it back, `publish` answers `unresolved`, `claim` and `preview` still work,
@@ -538,9 +550,13 @@ case counts. No archive has these files, also with `discard`.
 The setting is only for files that Git ignores. Tracked, changed and untracked files stay
 work, also in a listed directory. These stop the removal although they are listed:
 
-- an ignored file with the [name of a credential file](#discard-the-work). Many packages
-  bring one, for example `cacert.pem` in a Python environment. Delete such a directory
-  by hand first;
+- an ignored file with the [name of a credential file](#discard-the-work). Inside a
+  `recreatable` entry, a regular `.pem` file of at most 2 MiB is allowed when it contains
+  only valid X.509 `CERTIFICATE` or `PUBLIC KEY` PEM blocks (without PEM headers), with
+  optional blank lines, `#` comments, or printable ASCII CA bundle headers followed by `===`
+  underlines (such as `certifi/cacert.pem` in a Python environment). Symlinks, special
+  files, malformed or non-PEM `.pem` files, private keys (`.key`, `PRIVATE KEY` PEMs,
+  `.p12`, `.pfx`), `.env` files, and other credential names still stop the removal;
 - a nested Git repository, which can have work of its own. pr-guard knows it by its
   `.git`, so it does not find a bare repository;
 - a directory that pr-guard cannot read, or that its owner may not write.
@@ -820,8 +836,13 @@ backend process, and the cursor is all that the next one needs.
 - The wait is refused with `backend_unavailable` if the last read of the pull request
   failed, or without `until` if the last read of the results or their runs did. With
   `until`, a last read of only the reviews, results or runs that failed gives `timeout`.
-  It is refused at once after a rate limit, or if the forge does not permit a read of
-  the pull request, its reviews, its results or their runs.
+  It is refused at once after a rate limit, an oversized reply (`ErrTooLarge`, unless
+  a `next_step` such as `refresh` from a conflict is established independently without
+  the oversized read, in which case `until` can still report `settled`), or if the
+  forge does not permit a read of the pull request, its reviews, its results or their
+  runs. For a command-backed `forge.token`, an HTTP `401` refreshes the token once per
+  error streak (up to 3 refreshes per wait) before refusing; HTTP `403`, rate limits,
+  and static file tokens are never retried.
 
 ### Review findings
 
@@ -863,7 +884,7 @@ permission to merge.
 | --- | --- |
 | `refresh` | A workspace of the `principal` for the pull request [holds a merge](#refresh): `refresh` returns it, and [`resolve`](#resolve) ends it. Or the pull request has a conflict: on GitHub `mergeable` is `false`, on Forgejo pr-guard [found it itself](#conflicts-on-forgejo). |
 | `fix_checks` | A required check failed. |
-| `address_review` | A review asks for changes, is not dismissed, and its author did not approve or ask for changes later, also not in a review that is dismissed now. A comment does not replace it. A review of the current head is answered only by a review of that head. After a push it still counts, unless a review of its author was requested again. |
+| `address_review` | A review asks for changes, is not dismissed, and its author did not approve or ask for changes later, also not in a review that is dismissed now. A comment does not replace it. A review of the current head is answered only by a review of that head. After a push without a new review request, it waits while required checks or `waiting_checks` are running on the current head, then returns `address_review` once those checks finish (unless a required check failed). |
 | `release_hold` | Nothing above, and the `principal` has a [hold](#holds) on the pull request. |
 | `wait` | A required check runs, is pending or has no entry, and is not late (see below), a name in [`waiting_checks`](#configuration-file) is pending, or a review is requested. |
 | `ask_maintainer` | Nothing of the above. For example, all required checks passed, or one is canceled, skipped, missing or not started for too long, or has a state that pr-guard does not know. |
@@ -881,8 +902,9 @@ permission to merge.
   without a limit.
 - On Forgejo, pr-guard reads this only when the limit has passed: the job of the
   result must be `waiting` or `blocked`. A result without a [run](#runs-and-log-excerpts)
-  of this pull request does not say it. If the run cannot be read, a step that would
-  be `wait` is left out.
+  of this pull request does not say it. If the run cannot be read, a step that depends
+  on whether that check started (such as `wait`, or `release_hold` with an unanswered
+  prior-head change request) is left out.
 - On GitHub, a check run or a workflow run that is `queued`, `requested` or
   `pending` has not started. A commit status does not say it. An app can keep its
   check run `queued` while it works.
@@ -915,12 +937,15 @@ Forgejo can still use the conflict state and the time of the earlier head.
 Forgejo does not say why a pull request cannot be merged. So pr-guard plans the merge of
 the target branch itself, as [`refresh`](#refresh) does, and gives `refresh` only if that
 merge has a conflict. It does this for an open pull request into `target_branch` that is
-not a draft and for which the `principal` has a workspace. **For every other pull
-request, a conflict gives no `next_step`**, and `wait_event` with `until` does not end on
-it.
+not a draft whenever `state_dir` is configured: it fetches the workspace branch when the
+`principal` has a local workspace, or `refs/pull/<number>/head` (initializing the bare
+clone in `state_dir` if absent) when no local workspace exists on this host. **Without
+`state_dir` (or for another pull request), a conflict gives no `next_step`**, and
+`wait_event` with `until` does not end on it.
 
-- The plan needs Git and the clone in `state_dir`. It takes no lock and changes no
-  workspace. It adds only Git objects to the clone.
+- The plan needs Git and `state_dir`. When the clone already exists, it takes no lock
+  and changes no workspace, adding only Git objects to the clone. When the clone does
+  not exist yet, it initializes the bare clone in `state_dir` first.
 - It takes 30 seconds at most, less in a short wait. If it fails, the `next_step` stays
   absent. The reason is not in the reply.
 - `wait_event` reads the target branch each time. It fetches and plans again only for
@@ -935,6 +960,9 @@ commit statuses. For GitHub, also read [its rules](#results-on-github).
 - Only the required checks decide `status`. Each one matches by its exact name, and
   its newest entry counts (for GitHub, see below). A required name without an entry is `pending`. Without any
   required check, `status` is never `success`: it stays `pending`, so do not wait for it.
+- Because `skipped` does not count as `success`, mutually exclusive or conditional CI
+  profiles should report one required summary check rather than listing each branch of
+  the matrix directly.
 - A required name must belong to one workflow job only. Workflows that share the name
   write one result, and the last one to report can hide a failure.
 - A failure with the description exactly "Has been cancelled" counts as `canceled`.
@@ -968,7 +996,9 @@ tries of one job. A check has both only if all of this holds, and neither otherw
 - Forgejo Actions wrote the result, and the result names the run and the job.
 - The run is of this pull request and this head.
 - The job has the name of the check, and its current attempt has the same
-  `conclusion`.
+  `conclusion`. On Forgejo, attempt 1 of a canceled Actions job also matches a
+  `failure` commit status even if its description text differs from "Has been
+  cancelled" (keeping `conclusion` as `failure`). Attempt 2 or later stays strict.
 
 So a result from another program or from a `push` run has no `run`. A run that a
 closing started under `pull_request_target` has none either. Forgejo writes no new
@@ -1029,12 +1059,15 @@ alias = "sample"
 | `version` | Required. The number 1. |
 | `state_dir` | The [state directory](#state-directory), as an absolute path without `.` or `..` parts and without a trailing `/`. It can be absent. With it, `lanes`, `claim` and `doctor` need `principal`. |
 | `forge` | The table [`[forge]`](#forge). It can be absent. |
-| `workspace_dir` | Where the [workspaces](#workspaces) are, in the form of `state_dir` and not equal to, inside or around it. pr-guard compares the text of the two paths and does not follow links. Its parent directory must exist. If it exists itself, the rules of the [state directory](#state-directory) hold: no link, and only your account or root may write it. It can be absent. |
+| `workspace_dir` | Default directory for [workspaces](#workspaces), in the form of `state_dir` and not equal to, inside or around it. pr-guard compares the text of the two paths and does not follow links. Its parent directory must exist. If it exists itself, the rules of the [state directory](#state-directory) hold: no link, and only your account or root may write it. It can be absent, including when repositories set `repositories.workspace_dir`. |
 | `archive_limit_mb` | The largest size of one [archive](#discard-the-work), from 1 to 1024 MiB. The default is 64. |
 | `archive_days` | How long an archive stays, from 1 to 3650 days. The default is 30. |
+| `max_programs` | How many backend processes one adapter runs at the same time, from 2 to 128. The default is 16. `mcp` reads this once at startup, so restart the MCP server after changing it. |
+| `max_waits` | How many of those processes may be `wait_event`, from 1 to 127 and strictly less than `max_programs`. The default is 8. `mcp` reads this once at startup, so restart the MCP server after changing it. |
 | `principal` | Who owns the workspaces, in the form of an [alias](contract.md#repositories). See [Holder and lease](contract.md#holder-and-lease). It can be absent. |
 | `repositories` | A list of tables, one for each repository. It can be absent. |
 | `repositories.alias` | Required. An [alias](contract.md#repositories) that no other entry has. |
+| `repositories.workspace_dir` | Optional per-repository workspace directory, with the same path and trust rules as `workspace_dir`. It must not be equal to, inside or around `state_dir`, and must not be strictly inside or around `workspace_dir` or another repository's `workspace_dir` (exact equality is allowed to share a directory). |
 | `repositories.repository` | Required with `[forge]`, otherwise an error. `owner/name` on the forge: each part has letters, digits, `.`, `_` or `-` and is not `.` or `..`. A GitHub owner has no `.` and starts with a letter or digit. No two entries can have the same one, also in another case. |
 | `repositories.required_checks` | Only with `[forge]`. It can be absent. 1 to 50 different check names, not empty, without space at the start or end. |
 | `repositories.waiting_checks` | Only with `[forge]`. 1 to 50 names as in `required_checks`, whose `pending` means that somebody else is at work, for example a merge queue. Used by [`next_step`](#next-step). It can be absent. |
