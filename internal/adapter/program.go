@@ -66,9 +66,15 @@ func NewProgram(stop context.Context, path string) (*Program, error) {
 	if !programsSupported {
 		return nil, errors.New("a backend program needs Linux or macOS")
 	}
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("backend program path must be absolute")
+	}
 	info, err := os.Stat(path)
-	if err != nil || !filepath.IsAbs(path) || !info.Mode().IsRegular() {
-		return nil, errors.New("a backend program needs the absolute path of a regular file")
+	if err != nil {
+		return nil, errors.New("backend program file cannot be found or read")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("backend program path is not a regular file")
 	}
 	return &Program{path: path, stop: stop, label: sessionLabels(),
 		slots: make(chan struct{}, maxPrograms), waits: make(chan struct{}, maxWaits)}, nil

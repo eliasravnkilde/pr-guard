@@ -72,9 +72,25 @@ func TestNewProgram(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	for path, want := range map[string]bool{p.path: true, link: true, dir: false, "program": false, "": false, "/dev/null": false, p.path + "x": false} {
-		if _, err := NewProgram(t.Context(), path); (err == nil) != want {
-			t.Errorf("%q: %v", path, err)
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{p.path, ""},
+		{link, ""},
+		{"program", "backend program path must be absolute"},
+		{"", "backend program path must be absolute"},
+		{p.path + "x", "backend program file cannot be found or read"},
+		{dir, "backend program path is not a regular file"},
+		{"/dev/null", "backend program path is not a regular file"},
+	} {
+		_, err := NewProgram(t.Context(), tc.path)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("valid path: %v", err)
+			}
+		} else if err == nil || err.Error() != tc.want {
+			t.Errorf("path %q: got %v, want %q", tc.path, err, tc.want)
 		}
 	}
 }

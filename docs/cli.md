@@ -39,7 +39,9 @@ printf '%s\n' '{}' | ./pr-guard read --backend /usr/local/bin/my-backend lanes
 ```
 
 This option is supported on Linux and macOS. The path must be absolute and lead
-to a regular file. Otherwise the command fails before it reads any input. No
+to a regular file. Otherwise the command fails before it reads any input.
+The error says whether the path is relative, the file cannot be found or read,
+or the path is not a regular file. It never includes the path. No
 environment variable or request can set the path. Anyone who can edit the
 configuration of your MCP client can change it, so protect that file from the
 clients that use it.
