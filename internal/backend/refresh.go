@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"slices"
 
 	"github.com/mikomiel/pr-guard/internal/config"
@@ -90,6 +89,11 @@ func (p *publisher) refresh(ctx context.Context) contract.Response {
 			return unmet("The workspace and its remote branch both have commits that the other does not have. " +
 				"Prepare a new workspace and copy the changes into it.")
 		}
+	}
+	// A closed record was pushed once. A branch that lost it stays without it.
+	if remote && s.record != nil && !s.unfinished && s.outcome == publish.Unpushed {
+		return unmet("The remote branch no longer has the published commit. " +
+			"Prepare a new workspace and copy the changes into it.")
 	}
 	who := p.identity()
 	move, err := p.turn.PlanMerge(ctx, s.git, head, start, target, publish.Env(who, who))
@@ -347,7 +351,7 @@ func notMoved(err error) contract.Response {
 func (p *publisher) inTheWay(head string, blocked *workspace.InTheWayError) contract.Response {
 	var paths []string
 	for _, file := range blocked.Files {
-		if fs.ValidPath(file.Path) {
+		if contract.IsPath(file.Path) {
 			paths = append(paths, file.Path)
 		}
 	}
