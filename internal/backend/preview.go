@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/mikomiel/pr-guard/internal/config"
@@ -27,7 +28,7 @@ func preview(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	if jsonv2.Unmarshal(req.Arguments, &args) != nil {
 		return contract.Response{}, errRequest
 	}
-	if cfg.StateDir == "" || cfg.WorkspaceDir == "" || cfg.Principal == "" {
+	if cfg.StateDir == "" || !cfg.HasWorkspaceDir() || cfg.Principal == "" {
 		return refuse("preview needs state_dir, workspace_dir and principal"), nil
 	}
 	git, err := newGit()
@@ -36,7 +37,7 @@ func preview(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	}
 	ctx, cancel := context.WithTimeout(ctx, readLimit)
 	defer cancel()
-	view, err := workspace.Look(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, args.Handle)
+	view, err := workspace.LookIn(cfg.StateDir, workspaceRoots(cfg), cfg.Principal, args.Handle)
 	if err != nil {
 		return refusedPreview(err), nil
 	}
@@ -54,6 +55,7 @@ func preview(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	if err != nil {
 		return refusedPreview(err), nil
 	}
+	report.Inputs = reportInputs(repository.Inputs)
 	res := contract.Response{Version: req.Version, Outcome: contract.OK, Data: report}
 	// The adapter drops a larger reply and reports the read as uncertain.
 	if reply, err := json.Marshal(res); err != nil || len(reply) >= maxRequest { // Serve adds a newline.
@@ -63,6 +65,21 @@ func preview(ctx context.Context, cfg *config.Config, req request) (contract.Res
 		tell("the lease of the workspace is not renewed") // The report still holds.
 	}
 	return res, nil
+}
+
+func reportInputs(declared []config.Input) []contract.Input {
+	if len(declared) == 0 {
+		return nil
+	}
+	out := make([]contract.Input, len(declared))
+	for i, in := range declared {
+		value := in.Value
+		if list, ok := value.([]string); ok {
+			value = slices.Clone(list)
+		}
+		out[i] = contract.Input{Name: in.Name, Description: in.Description, Required: in.Required, Value: value}
+	}
+	return out
 }
 
 // remoteTip returns the tip of the branch of a publication, or "" if it cannot

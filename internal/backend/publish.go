@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/mikomiel/pr-guard/internal/config"
@@ -38,7 +40,7 @@ func publishRequest(ctx context.Context, cfg *config.Config, session string, r c
 	if cfg.Forge != nil && cfg.Forge.WriteToken == nil {
 		return refuse("publish needs forge.write_token")
 	}
-	return underLock(cfg, session, contract.OpPublish, r.Handle, workspace.BeginPublication,
+	return underLock(cfg, session, contract.OpPublish, r.Handle, workspace.BeginPublicationIn,
 		func(p *publisher) contract.Response {
 			p.req = r
 			return p.run(ctx)
@@ -47,12 +49,12 @@ func publishRequest(ctx context.Context, cfg *config.Config, session string, r c
 
 // underLock runs a write on the workspace of handle under the lock of its record.
 func underLock(cfg *config.Config, session string, op contract.Operation, handle string,
-	begin func(string, string, string, string, string) (*workspace.Publication, error),
+	begin func(string, workspace.Roots, string, string, string) (*workspace.Publication, error),
 	run func(*publisher) contract.Response) contract.Response {
-	if cfg.Forge == nil || cfg.StateDir == "" || cfg.WorkspaceDir == "" || cfg.Principal == "" {
+	if cfg.Forge == nil || cfg.StateDir == "" || !cfg.HasWorkspaceDir() || cfg.Principal == "" {
 		return refuse(string(op) + " needs [forge], state_dir, workspace_dir and principal")
 	}
-	turn, err := begin(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, session, handle)
+	turn, err := begin(cfg.StateDir, workspaceRoots(cfg), cfg.Principal, session, handle)
 	if err != nil {
 		return refusedWrite(err)
 	}
@@ -306,6 +308,44 @@ func sameRequest(a, b contract.PublishRequest) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+func validateInputs(declared []config.Input, supplied map[string]any) contract.Response {
+	byName := make(map[string]config.Input, len(declared))
+	for _, in := range declared {
+		byName[in.Name] = in
+	}
+	for _, name := range slices.Sorted(maps.Keys(supplied)) {
+		in, ok := byName[name]
+		if !ok {
+			res := refusal(contract.InvalidValue, "inputs", "The preview has no input with one of these names.")
+			res.Outcome = contract.Invalid
+			return res
+		}
+		v, msg := supplied[name], ""
+		_, isAny := v.([]any)
+		_, isStr := v.([]string)
+		_, isOne := v.(string)
+		if in.Many && !isAny && !isStr {
+			msg = "Input " + name + " expects a list of strings."
+		} else if !in.Many && !isOne {
+			msg = "Input " + name + " expects one string."
+		}
+		if msg != "" {
+			return contract.Response{Outcome: contract.Invalid, Reason: contract.InvalidValue, Field: "inputs",
+				Problems: &[]contract.ProblemEntry{{Field: name, Message: msg}}}
+		}
+	}
+	var missing []contract.ProblemEntry
+	for _, in := range declared {
+		if in.Required && supplied[in.Name] == nil {
+			missing = append(missing, contract.ProblemEntry{Field: in.Name, Message: "Input " + in.Name + " is required."})
+		}
+	}
+	if len(missing) > 0 {
+		return contract.Response{Outcome: contract.Refused, Reason: contract.RequirementsNotMet, Problems: &missing}
+	}
+	return contract.Response{}
+}
+
 // pulls returns the pull requests of the branch of the workspace.
 func (p *publisher) pulls(ctx context.Context) ([]forge.Pull, error) {
 	return p.reader.Pulls(ctx, p.repository.Repository, p.delivery.Branch, p.repository.TargetBranch)
@@ -393,13 +433,13 @@ func (p *publisher) identity() publish.Identity {
 
 // publishNew makes the commit of the named files and delivers it.
 func (p *publisher) publishNew(ctx context.Context) contract.Response {
-	switch {
-	case p.shadowed:
+	if p.shadowed {
 		return notSent(publish.ErrShadowed)
-	case p.req.Inputs != nil: // The preview of this backend has none.
-		res := refusal(contract.InvalidValue, "inputs", "The preview has no input with one of these names.")
-		res.Outcome = contract.Invalid
+	}
+	if res := validateInputs(p.repository.Inputs, p.req.Inputs); res.Outcome != "" {
 		return res
+	}
+	switch {
 	case p.req.Title == "":
 		return refusal(contract.RequirementsNotMet, "title", "A new commit needs a title.")
 	// A text command writes the title, and Write refuses a long one.
@@ -445,20 +485,19 @@ func (p *publisher) publishNew(ctx context.Context) contract.Response {
 		record.Title, record.Body, record.Undescribed = texts.Title, texts.Body, true
 	}
 	var refused error
-	judged := false
+	var verdict *publish.Verdict
 	who := p.identity()
 	commit, err := publish.Commit(ctx, p.delivery.Hooks.Git, p.worktree, made, who, who, p.turn.Lock(),
 		func(parent, commit string, entries map[string]string) error {
 			if commit == "" { // HEAD did not move.
 				return p.turn.Store(before, false)
 			}
-			if !judged {
+			if verdict == nil {
 				d := p.delivery
 				d.Commit = commit
-				if refused = publish.Judge(ctx, d); refused != nil {
+				if verdict, refused = publish.Judge(ctx, d); refused != nil {
 					return refused
 				}
-				judged = true
 			}
 			record.Parent, record.Commit, record.Before = parent, commit, entries
 			return p.turn.Store(record, true)
@@ -480,7 +519,7 @@ func (p *publisher) publishNew(ctx context.Context) contract.Response {
 	publishStep("committed")
 
 	d := p.delivery
-	d.Commit, d.Step, d.Created = commit, "the commit", p.turn.BranchCreated
+	d.Commit, d.Judged, d.Step, d.Created = commit, verdict, "the commit", p.turn.BranchCreated
 	tip, err := publish.Push(afterCommit(ctx), d)
 	publishStep("pushed")
 	if err != nil {

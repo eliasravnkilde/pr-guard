@@ -5,7 +5,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/pr-guard/internal/workspace"
 )
@@ -291,5 +294,171 @@ func TestCleanupCLIArgumentsAndNotTool(t *testing.T) {
 	}
 	if strings.Contains(out.String(), `"cleanup"`) {
 		t.Fatalf("cleanup must not be offered as an MCP tool: %s", out.String())
+	}
+}
+
+func TestCleanupAndRunPerRepositoryWorkspaceDir(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		withDefault bool
+	}{
+		{"override-only", false},
+		{"mixed-root", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCleanupFixture(t)
+			raw, err := os.ReadFile(f.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			overrideWork := filepath.Join(f.root, "override-work")
+			text := string(raw)
+			if !tc.withDefault {
+				text = strings.Replace(text, "workspace_dir = \""+f.work+"\"\n", "", 1)
+			}
+			text += "workspace_dir = \"" + overrideWork + "\"\n"
+			if err := os.WriteFile(f.cfg, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			handle, dir := f.prepare()
+			wantDir := filepath.Join(overrideWork, handle)
+			if dir != wantDir {
+				t.Fatalf("prepare path=%q, want %q", dir, wantDir)
+			}
+			if tc.withDefault {
+				if _, err := os.Lstat(filepath.Join(f.work, handle)); !os.IsNotExist(err) {
+					t.Fatalf("default work dir unexpectedly contains %s: %v", handle, err)
+				}
+			}
+
+			pwd, err := exec.LookPath("pwd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			outFile := filepath.Join(t.TempDir(), "out")
+			outF, err := os.Create(outFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errFile := filepath.Join(t.TempDir(), "err")
+			errF, err := os.Create(errFile)
+			if err != nil {
+				outF.Close()
+				t.Fatal(err)
+			}
+			code := runLocked([]string{"--config", f.cfg, handle, pwd}, nil, outF, errF)
+			outF.Close()
+			errF.Close()
+			outBytes, err := os.ReadFile(outFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errBytes, _ := os.ReadFile(errFile)
+			if code != 0 || strings.TrimSpace(string(outBytes)) != wantDir {
+				t.Fatalf("runLocked exit=%d stdout=%q stderr=%q want=%q", code, string(outBytes), string(errBytes), wantDir)
+			}
+
+			f.land(dir, "landed.txt")
+			f.release()
+
+			var out, diag bytes.Buffer
+			code = runCLI(t.Context(), []string{"cleanup", "--config", f.cfg}, nil, &out, &diag, nil)
+			if code != 0 || diag.Len() != 0 {
+				t.Fatalf("cleanup exit %d, stdout=%s stderr=%s", code, out.String(), diag.String())
+			}
+			var report cleanupReport
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+				t.Fatalf("bad JSON %s: %v", out.String(), err)
+			}
+			if report.Outcome != "ok" || len(report.Removed) != 1 || report.Removed[0].Handle != handle {
+				t.Fatalf("unexpected report: %+v", report)
+			}
+			if _, err := os.Lstat(wantDir); !os.IsNotExist(err) {
+				t.Fatalf("workspace not removed %s: %v", wantDir, err)
+			}
+		})
+	}
+}
+
+func TestCleanupCLIPrune(t *testing.T) {
+	f := newCleanupFixture(t)
+	handle, wt := f.prepare()
+	cloneDir, stateFile := filepath.Join(f.state, "clones", "sample.git"), filepath.Join(f.state, "clones", "sample.json")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(name, body string) string {
+		must(os.WriteFile(filepath.Join(wt, name), []byte(body), 0o600))
+		f.git(wt, "add", name)
+		f.git(wt, "commit", "--quiet", "-m", body)
+		return f.git(wt, "rev-parse", "HEAD")
+	}
+	cat := func(id string) error { return exec.Command("git", "-C", cloneDir, "cat-file", "-e", id).Run() }
+	backdate := func() {
+		old := time.Now().Add(-72 * time.Hour)
+		must(filepath.WalkDir(filepath.Join(cloneDir, "objects"), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			return os.Chtimes(p, old, old)
+		}))
+	}
+	run := func(want int) cleanupReport {
+		var out, diag bytes.Buffer
+		if code := runCLI(t.Context(), []string{"cleanup", "--config", f.cfg}, nil, &out, &diag, nil); code != want {
+			t.Fatalf("exit %d want %d: %s %s", code, want, out.String(), diag.String())
+		}
+		if all := out.String() + diag.String(); strings.Contains(all, "synthetic-cleanup-token") || strings.Contains(all, f.root) || strings.Contains(all, "127.0.0.1") {
+			t.Fatalf("private leak: %s", all)
+		}
+		var rep cleanupReport
+		must(json.Unmarshal(out.Bytes(), &rep))
+		return rep
+	}
+	gBase, upstream := commit("g.txt", "g-base\n"), commit("c.txt", "upstream\n")
+	f.git(wt, "reset", "--quiet", "--hard", gBase)
+	base := commit("c.txt", "local\n")
+	must(os.WriteFile(filepath.Join(wt, "g.txt"), []byte("dirty-autostash\n"), 0o600))
+	_ = exec.Command("git", "-C", wt, "-c", "user.name=Example", "-c", "user.email=example@example.com", "rebase", "--autostash", upstream).Run()
+	if _, err := os.Stat(filepath.Join(cloneDir, "worktrees", handle, "rebase-merge", "autostash")); err != nil {
+		t.Fatalf("missing autostash: %v", err)
+	}
+	garbage := f.git(cloneDir, "commit-tree", f.git(cloneDir, "mktree"), "-m", "garbage")
+	backdate()
+	if rep := run(0); rep.Outcome != "ok" || len(rep.PrunedClones) != 0 || cat(garbage) != nil {
+		t.Fatalf("expected rebase skip keeping garbage: %+v", rep)
+	}
+	f.git(wt, "rebase", "--abort")
+	if got, err := os.ReadFile(filepath.Join(wt, "g.txt")); err != nil || string(got) != "dirty-autostash\n" {
+		t.Fatalf("autostash lost: %q %v", got, err)
+	}
+	refreshed := commit("f.txt", "refreshed\n")
+	f.git(wt, "reset", "--quiet", "--hard", base)
+	origHead := commit("f.txt", "orig-head\n")
+	f.git(wt, "reset", "--quiet", "--hard", base)
+	f.git(wt, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+	f.git(wt, "update-ref", "ORIG_HEAD", origHead)
+	recPath, initBase := filepath.Join(f.state, "workspaces", handle+".json"), f.git(cloneDir, "rev-parse", "refs/pr-guard/target/main")
+	raw, err := os.ReadFile(recPath)
+	oldKey := `"base":"` + initBase + `"`
+	patched := bytes.Replace(raw, []byte(oldKey), []byte(oldKey+`,"refreshed":"`+refreshed+`"`), 1)
+	if err != nil || bytes.Equal(raw, patched) {
+		t.Fatalf("patch record: %v", err)
+	}
+	must(os.WriteFile(recPath, patched, 0o600))
+	backdate()
+	if rep := run(0); rep.Outcome != "ok" || !slices.Equal(rep.PrunedClones, []string{"sample"}) || cat(refreshed) != nil || cat(origHead) != nil || cat(garbage) == nil {
+		t.Fatalf("prune check failed: %+v", rep)
+	}
+	must(errors.Join(os.Remove(stateFile), os.WriteFile(filepath.Join(cloneDir, "worktrees", handle, "ORIG_HEAD"), []byte("bad\n"), 0o600)))
+	if rep := run(4); rep.Outcome != "uncertain" || len(rep.PrunedClones) != 0 {
+		t.Fatalf("uncertain: %+v", rep)
+	}
+	if _, err := os.Lstat(stateFile); !os.IsNotExist(err) {
+		t.Fatalf("state written: %v", err)
 	}
 }

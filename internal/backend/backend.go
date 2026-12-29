@@ -27,6 +27,7 @@ const maxRequest = 1 << 20 // The limit of the adapter, also for a reply.
 type request struct {
 	Version   int                `json:"version"`
 	Session   string             `json:"session"` // The label of the connection.
+	Client    string             `json:"client"`  // Untrusted self-reported client name.
 	Operation contract.Operation `json:"operation"`
 	Arguments jsontext.Value     `json:"arguments"`
 }
@@ -97,6 +98,9 @@ func Serve(cfg *config.Config, in io.Reader, out io.Writer, watch func() (contex
 	if err != nil || len(raw) > maxRequest || jsonv2.Unmarshal(raw, &req) != nil {
 		return errRequest
 	}
+	if req.Client != "" && !contract.IsClientName(req.Client) {
+		req.Client = ""
+	}
 	ctx, stop := watch()
 	defer stop()
 	res := unavailable
@@ -142,7 +146,7 @@ func lanes(_ context.Context, cfg *config.Config, req request) (contract.Respons
 		if cfg.Principal == "" { // An empty list would hide its workspaces.
 			return refuse("lanes needs principal"), nil
 		}
-		all, err := workspace.Lanes(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, req.Session)
+		all, err := workspace.LanesIn(cfg.StateDir, workspaceRoots(cfg), cfg.Principal, req.Session)
 		if err != nil {
 			return refuse(err.Error()), nil
 		}

@@ -147,6 +147,48 @@ var (
 	readLimit = config.ReadLimit // Of one read of the remote branch.
 )
 
+// Verdict proves that Judge passed every configured check on a fixed commit set
+// for one Delivery. Push reuses it only when the delivery parameters, commit
+// list, and checks match verbatim.
+type Verdict struct {
+	commit, expected, target, repo string
+	noChecks                       bool
+	commits                        []string
+	checks                         []hook.Check
+}
+
+func cloneChecks(in []hook.Check) []hook.Check {
+	if in == nil {
+		return nil
+	}
+	out := make([]hook.Check, len(in))
+	for i, c := range in {
+		c.Args = slices.Clone(c.Args)
+		out[i] = c
+	}
+	return out
+}
+
+func sameChecks(a, b []hook.Check) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || a[i].Stage != b[i].Stage || a[i].Limit != b[i].Limit || a[i].Scan != b[i].Scan ||
+			!slices.Equal(a[i].Args, b[i].Args) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d Delivery) judged(commits []string) bool {
+	v := d.Judged
+	return v != nil && v.commit == d.Commit && v.expected == d.Expected && v.target == d.Target &&
+		v.repo == d.Hooks.Repo && v.noChecks == d.NoChecks &&
+		slices.Equal(v.commits, commits) && sameChecks(v.checks, d.Checks)
+}
+
 // Delivery is one commit and the branch that it is for.
 type Delivery struct {
 	// Git, the private clone and the directory of the checks. The checks and the
@@ -160,6 +202,9 @@ type Delivery struct {
 	Expected, Target string
 	Checks           []hook.Check
 	NoChecks         bool // The operator has none. It must say so.
+	// Judged carries a Verdict from an earlier Judge call on the same delivery.
+	// Push skips re-running checks only when it matches verbatim.
+	Judged *Verdict
 	// Step is what ran just before Push. A refusal for the time names it.
 	Step string
 	// Created, if it is not nil, is called when the server has confirmed that this
@@ -216,7 +261,7 @@ func Push(ctx context.Context, d Delivery) (string, error) {
 		return "", err
 	}
 	// Without a new commit, every one is on the server already.
-	if len(commits) > 0 {
+	if len(commits) > 0 && !d.judged(commits) {
 		if short(ctx, reserve) {
 			return "", noTime(step)
 		}
@@ -296,22 +341,35 @@ func fullID(id string) bool {
 
 // Judge runs the checks of Push on the commits that a push of d would add, so
 // that a refusal can come before HEAD names the commit. It sends nothing.
-func Judge(ctx context.Context, d Delivery) error {
+// The returned Verdict lets Push skip re-running identical checks when the
+// delivery parameters, commit list, and checks match verbatim.
+func Judge(ctx context.Context, d Delivery) (*Verdict, error) {
 	// The clone may not have the tip, and newCommits must compare with it.
 	if d.Expected != contract.TipAbsent {
 		if _, err := d.Below(ctx, d.Commit, d.Expected); err != nil {
-			return workspace.Hide(ctx, errRead, err)
+			return nil, workspace.Hide(ctx, errRead, err)
 		}
 	}
 	commits, err := d.newCommits(ctx)
-	if err != nil || len(commits) == 0 {
-		return err
+	if err != nil {
+		return nil, err
+	}
+	verdict := &Verdict{
+		commit: d.Commit, expected: d.Expected, target: d.Target,
+		repo: d.Hooks.Repo, noChecks: d.NoChecks,
+		commits: slices.Clone(commits), checks: cloneChecks(d.Checks),
+	}
+	if len(commits) == 0 {
+		return verdict, nil
 	}
 	reserve := pushLimit + 2*readLimit
 	if short(ctx, reserve) {
-		return noTime("an earlier step")
+		return nil, noTime("an earlier step")
 	}
-	return d.judge(ctx, commits, reserve)
+	if err := d.judge(ctx, commits, reserve); err != nil {
+		return nil, err
+	}
+	return verdict, nil
 }
 
 // judge runs each check once on the commits, and leaves reserve of ctx.
@@ -415,12 +473,22 @@ func (d Delivery) confirm(ctx context.Context) (string, error) {
 // The fetch gets the objects and writes no ref. After it, Settle with this tip
 // asks the server for nothing, so the caller can read before it takes a lock.
 func (d Delivery) Fetch(ctx context.Context, commit string) error {
+	return d.FetchRef(ctx, d.ref(), commit)
+}
+
+// FetchRef gets the history of commit from ref into the clone. It fetches only
+// if the clone does not already have all of its history. The fetch gets the
+// objects and writes no ref.
+func (d Delivery) FetchRef(ctx context.Context, ref, commit string) error {
+	if !strings.HasPrefix(ref, "refs/") {
+		return errors.New("invalid fetch ref")
+	}
 	// A fetch that was cut off can leave commit without its parents or files.
 	// Like the check of fetch itself, this walks to the refs of the clone.
 	whole := gitcmd.Command{Args: []string{"rev-list", "--quiet", "--objects", commit, "--not", "--all"}}
 	if _, err := d.git(ctx, whole); err != nil {
 		if _, err := d.remote(ctx, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-			d.Remote.URL, d.ref()); err != nil {
+			d.Remote.URL, ref); err != nil {
 			return err
 		}
 		if _, err := d.git(ctx, whole); err != nil {

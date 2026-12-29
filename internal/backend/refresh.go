@@ -19,7 +19,7 @@ const maxPathBytes = 128 << 10
 
 func refresh(ctx context.Context, cfg *config.Config, req request) (contract.Response, error) {
 	handle := func(ctx context.Context, r contract.RefreshRequest) contract.Response {
-		res := underLock(cfg, req.Session, contract.OpRefresh, r.Handle, workspace.BeginRefresh,
+		res := underLock(cfg, req.Session, contract.OpRefresh, r.Handle, workspace.BeginRefreshIn,
 			func(p *publisher) contract.Response { return p.refresh(ctx) })
 		res.Version = r.Version // Refresh compares it with the request.
 		return res
@@ -132,7 +132,8 @@ func (p *publisher) bring(ctx context.Context, s settled, pull int64, head strin
 		}
 		delivery = p.delivery
 		delivery.Commit, delivery.Expected = move.Commit, s.tip
-		if err := publish.Judge(ctx, delivery); err != nil {
+		verdict, err := publish.Judge(ctx, delivery)
+		if err != nil {
 			res := notSent(err)
 			// The commit is in the workspace already, so a repeat gets the same.
 			if res.Reason == contract.RequirementsNotMet && p.turn.Unpushed() == head {
@@ -141,6 +142,7 @@ func (p *publisher) bring(ctx context.Context, s settled, pull int64, head strin
 			}
 			return res
 		}
+		delivery.Judged = verdict
 	}
 	if err := p.turn.Merge(ctx, s.git, move); err != nil {
 		if errors.As(err, &blocked) {
