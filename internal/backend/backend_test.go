@@ -114,3 +114,51 @@ func TestServeCanceledRead(t *testing.T) {
 		}
 	})
 }
+
+func TestServeClient(t *testing.T) {
+	old := reads[contract.Lanes]
+	t.Cleanup(func() { reads[contract.Lanes] = old })
+	var got string
+	reads[contract.Lanes] = func(_ context.Context, _ *config.Config, req request) (contract.Response, error) {
+		got = req.Client
+		return contract.Response{Outcome: contract.OK, Data: contract.LaneList{Repositories: []string{}, Lanes: []contract.Lane{}}}, nil
+	}
+	cfg := &config.Config{Repositories: []config.Repository{{Alias: "alpha"}}}
+	maxValid := strings.Repeat("~", 100)
+	for _, tc := range []struct{ raw, want string }{
+		{`,"client":"example-agent"`, "example-agent"}, {`,"client":"` + maxValid + `"`, maxValid},
+		{"", ""}, {`,"client":null`, ""}, {`,"client":"bad\nname"`, ""}, {`,"client":"bad\tname"`, ""},
+		{`,"client":"bad\u007fname"`, ""}, {`,"client":"café"`, ""}, {`,"client":"` + strings.Repeat("a", 101) + `"`, ""},
+	} {
+		got = "sentinel"
+		var out bytes.Buffer
+		if err := Serve(cfg, strings.NewReader(`{"version":1,"operation":"lanes","arguments":{}`+tc.raw+`}`), &out, watch); err != nil || got != tc.want {
+			t.Errorf("%q: got=%q want=%q err=%v", tc.raw, got, tc.want, err)
+		}
+	}
+	for _, body := range []string{
+		`{"version":1,"client":123,"operation":"lanes","arguments":{}}`,
+		`{"version":1,"client":true,"operation":"lanes","arguments":{}}`,
+		`{"version":1,"client":[],"operation":"lanes","arguments":{}}`,
+		`{"version":1,"client":"a","client":"b","operation":"lanes","arguments":{}}`,
+	} {
+		var out bytes.Buffer
+		if err := Serve(cfg, strings.NewReader(body), &out, watch); err != errRequest || out.Len() != 0 {
+			t.Errorf("%s: out=%q err=%v", body, out.String(), err)
+		}
+	}
+	reads[contract.Lanes] = old
+	const req = `{"version":1,"client":"example-agent","operation":"lanes","arguments":{}}`
+	for name, tc := range map[string]struct {
+		cfg  *config.Config
+		want string
+	}{
+		"nil cfg":           {nil, `"reason":"backend_unavailable"`},
+		"missing principal": {&config.Config{StateDir: t.TempDir(), Repositories: cfg.Repositories}, `"outcome":"refused"`},
+	} {
+		var out bytes.Buffer
+		if err := Serve(tc.cfg, strings.NewReader(req), &out, watch); err != nil || !strings.Contains(out.String(), tc.want) {
+			t.Errorf("%s: out=%q err=%v", name, out.String(), err)
+		}
+	}
+}
